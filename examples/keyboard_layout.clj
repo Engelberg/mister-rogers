@@ -35,6 +35,27 @@
        "for exact proofs of optimality when good solutions are needed quickly "
        "to design ergonomic keyboard layouts for everyday programming and writing"))
 
+;; Finger assignment for columns 0..9 (0=L-pinky..3=L-index, 4=R-index..7=R-pinky)
+(def col->finger [0 1 2 3 3  4 4 5 6 7])
+
+(defn slot-pair-cost
+  "Finger-aware ergonomic bigram cost between two distinct keyboard slots s1 and s2:
+   - Opposite hands: low alternation cost (0.5)
+   - Same finger (SFB): steep penalty (4.0 + 2.0 * euclid)
+   - Same hand, different fingers, 2 rows apart (scissor): awkward penalty (3.0)
+   - Same hand, different fingers, 0-1 rows apart (roll): low cost (0.8 + 0.5 * row-diff)"
+  ^double [^long s1 ^long s2]
+  (let [r1 (quot s1 10) c1 (rem s1 10) hand1 (< c1 5) f1 (long (col->finger c1))
+        r2 (quot s2 10) c2 (rem s2 10) hand2 (< c2 5) f2 (long (col->finger c2))
+        row-diff (Math/abs (- r1 r2))]
+    (cond
+      (not= hand1 hand2) 0.5
+      (== f1 f2)         (let [euclid (Math/sqrt (+ (double (* row-diff row-diff))
+                                                    (double (* (- c1 c2) (- c1 c2)))))]
+                           (+ 4.0 (* 2.0 euclid)))
+      (== row-diff 2)    3.0
+      :else              (+ 0.8 (* 0.5 row-diff)))))
+
 (defn build-qap-data []
   (let [n (count keys-30)
         char->idx (zipmap keys-30 (range n))
@@ -42,7 +63,7 @@
         unigram (double-array n)
         ;; Symmetric bigram co-occurrence matrix
         ^"[[D" flow (make-array Double/TYPE n n)
-        ;; Pairwise travel cost between slots (same hand penalized more than alternating hands)
+        ;; Pairwise finger-aware transition cost between slots
         ^"[[D" dist (make-array Double/TYPE n n)
         chars (filter char->idx sample-corpus)]
     (doseq [c chars]
@@ -57,14 +78,9 @@
             (aset row-a b (+ (aget row-a b) 1.0))
             (aset row-b a (+ (aget row-b a) 1.0))))))
     (dotimes [s1 n]
-      (let [r1 (quot s1 10) c1 (rem s1 10) hand1 (< c1 5)
-            row ^doubles (aget dist s1)]
+      (let [row ^doubles (aget dist s1)]
         (dotimes [s2 n]
-          (let [r2 (quot s2 10) c2 (rem s2 10) hand2 (< c2 5)
-                euclid (Math/sqrt (+ (double (* (- r1 r2) (- r1 r2)))
-                                     (double (* (- c1 c2) (- c1 c2)))))
-                same-hand-pen (if (= hand1 hand2) 1.5 0.4)]
-            (aset row s2 (* same-hand-pen (+ 0.5 euclid)))))))
+          (aset row s2 (if (== s1 s2) 0.0 (slot-pair-cost s1 s2))))))
     {:n n
      :keys keys-30
      :effort (double-array slot-effort)
@@ -139,13 +155,27 @@
        (partition 10)
        (map #(apply str (interpose \space %)))))
 
+(def dvorak-keys
+  [\/ \, \. \p \y \f \g \c \r \l
+   \a \o \e \u \i \d \h \t \n \s
+   \; \q \j \k \x \b \m \w \v \z])
+
+(def colemak-keys
+  [\q \w \f \p \g \j \l \u \y \;
+   \a \r \s \t \d \h \n \e \i \o
+   \z \x \c \v \b \k \m \, \. \/])
+
 (defn demo
-  "Compares QWERTY against Robust Tabu Search and Parallel Tempering."
+  "Compares QWERTY, Dvorak, and Colemak against Robust Tabu Search and Parallel Tempering."
   ([] (demo 1.5))
   ([seconds]
    (let [data (build-qap-data)
          prob (make-keyboard-problem data)
-         qwerty-score ((:score prob) (vec (range 30)))
+         char->idx (zipmap keys-30 (range 30))
+         score-fn (:score prob)
+         qwerty-score (score-fn (vec (range 30)))
+         dvorak-score (score-fn (mapv char->idx dvorak-keys))
+         colemak-score (score-fn (mapv char->idx colemak-keys))
          cmp (mr/compare-strategies
               prob
               {:neighborhood n/swap
@@ -158,7 +188,9 @@
                               :replicas 8}}
                :stop {:max-runtime seconds}
                :runs 2})]
-     {:qwerty-score qwerty-score
-      :tabu-score   (get-in cmp [:tabu-robust :best-score])
-      :pt-score     (get-in cmp [:pt :best-score])
-      :best-layout  (format-layout (get-in cmp [:tabu-robust :best-solution]))})))
+     {:qwerty-score  qwerty-score
+      :dvorak-score  dvorak-score
+      :colemak-score colemak-score
+      :tabu-score    (get-in cmp [:tabu-robust :best-score])
+      :pt-score      (get-in cmp [:pt :best-score])
+      :best-layout   (format-layout (get-in cmp [:tabu-robust :best-solution]))})))

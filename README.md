@@ -6,7 +6,7 @@ Mister Rogers is a declarative Clojure library for discrete optimization via **l
 
 ## What is Local Neighborhood Search?
 
-Many real-world problems aren't just about finding *an* answer — they're about finding the *best* answer out of an astronomically large number of possibilities. Think of routing a delivery truck through 200 cities, assigning 80 conference talks to rooms and time slots while juggling dozens of speaker and attendee preferences, picking the most genetically diverse subset of 50 crops from a bank of 1,000, or laying out keys on a custom keyboard to minimize finger travel.
+Many real-world problems involve finding the *best* possible answer out of an astronomically large number of possibilities. Think of routing a delivery truck through 200 cities, assigning 80 conference talks to rooms and time slots while juggling dozens of speaker and attendee preferences, picking the most genetically diverse subset of 50 crops from a bank of 1,000, or laying out keys on a custom keyboard to minimize finger travel.
 
 If you have used exact solvers (like SAT, constraint programming, or integer programming — for example, [Rolling Stones](https://github.com/Engelberg/rolling-stones)), you know how powerful they are when you want a *proven* optimal solution to a problem with clean logical or linear integer constraints. But exact solvers hit a wall when:
 
@@ -20,7 +20,7 @@ If you have used exact solvers (like SAT, constraint programming, or integer pro
 2. **How to score a candidate solution** (any Clojure function returning a number, along with whether you want to minimize or maximize it).
 3. **What small tweaks ("moves") turn one solution into a nearby "neighbor"** (for example, swapping two items, reversing a segment of a route, or moving a talk to another room).
 
-From there, Mister Rogers applies a suite of battle-tested optimization strategies — from simple hill climbing to **Tabu Search**, **Simulated Annealing**, **Parallel Tempering**, and **Variable Neighborhood Search** — rapidly exploring millions of neighbors to find high-quality solutions. Because it is an *anytime* approach, it produces a valid answer almost immediately and keeps improving it for as long as you're willing to let it run.
+From there, Mister Rogers applies a suite of battle-tested optimization strategies — from simple hill climbing to **Tabu Search**, **Simulated Annealing**, **Parallel Tempering**, and **Variable Neighborhood Search** — rapidly exploring millions of neighbors to find high-quality solutions. Much like evolution, it's astonishing how effective it can be to combine a random search process with some pressure towards a goal. Because it is a continuous improvement approach, it produces a valid answer almost immediately and keeps improving it for as long as you're willing to let it run.
 
 ## Quickstart
 
@@ -63,7 +63,7 @@ We can represent a candidate solution as a vector of team assignments — e.g., 
    :score imbalance})
 ```
 
-Now we just pick a neighborhood — here, `(n/single-assign [0 1 2])` (which moves one task to a different team) combined with `n/pair-swap` (which swaps two tasks between teams) — and call `mr/optimize`. Since we know a perfectly balanced partition has an imbalance of `0`, we can pass `:target-score 0` alongside `:max-runtime` so the search stops immediately if it hits perfection:
+Now we just pick a neighborhood — here, `(n/single-assign [0 1 2])` (which tweaks the team assignment vector by moving one task to a different team) combined with `n/pair-swap` (which tweaks the team assignment vector by swapping two tasks between teams) — and call `mr/optimize`. Since we know a perfectly balanced partition has an imbalance of `0`, we can pass `:target-score 0` alongside `:max-runtime` so the search stops immediately if it hits perfection, or cuts off after a certain runtime otherwise.
 
 ```clojure
 => (mr/optimize partition-problem
@@ -85,7 +85,7 @@ Now we just pick a neighborhood — here, `(n/single-assign [0 1 2])` (which mov
             :score 0, :runtime-ms 3, :delta-ms 1, :step 48, :timestamp #inst "..."}]}
 ```
 
-Within 3 milliseconds and 48 steps, Mister Rogers found a perfectly balanced partition with a score of `0` and stopped right away!
+By making random tweaks to the assignment that improve the score, within 3 milliseconds and 48 steps, Mister Rogers found a perfectly balanced partition with a score of `0` and stopped right away!
 
 Notice how `partition-problem` is just a plain Clojure map with three keys:
 * `:goal` — `:minimize` or `:maximize`.
@@ -96,7 +96,7 @@ We used `mister-rogers.random` (`rng/uniform`) instead of `clojure.core/rand-int
 
 ### Reusable Problem Builders (Curried Closures)
 
-Notice that Mister Rogers never threads a separate `data` argument through your callbacks — your functions are just plain Clojure closures. When you want to run the same problem definition across multiple datasets, the idiomatic pattern is to write curried helper functions:
+In the above example, we built a custom init and score function that utilized our defined durations and fixed number of teams. If you want to write general-purpose init and score functions that take durations and number of teams as inputs, a good way to do that is a technique called currying, where you write functions that return other functions:
 
 ```clojure
 (defn partition-init [durations k]
@@ -116,8 +116,6 @@ Notice that Mister Rogers never threads a separate `data` argument through your 
    :init  (partition-init durations k)
    :score (partition-score durations k)})
 ```
-
-This keeps every callback signature across problems, constraints, and neighborhoods clean and uniform.
 
 ---
 
@@ -181,6 +179,101 @@ A few extra conveniences for `optimize-async`:
 * **`(mr/await run)`** blocks until an async run finishes on its own and returns the final map.
 * **`add-watch` / `remove-watch`** work directly on `run`, firing whenever a new best solution is found or the search stops.
 * **`with-open`** is supported (`run` implements `java.io.Closeable`, calling `stop!` on exit).
+* **`:history? false`** in the options map will disable the history log, useful in problems with an exceptionally large history.
+
+---
+
+## Neighborhoods
+
+To get the most out of the Mister Rogers library, there are really two key concepts you need to learn: neighborhoods and strategies. Neighborhoods define all the possible *moves* you can make to transform a solution into another candidate solution. If you imagine the search space as a graph structure and we are moving from one solution to another, then any solution you can move to is a *neighbor* in the graph, which is why we think of those possibilities as the *neighborhood*. Strategies control how a move is selected from the neighborhood. We'll discuss neighborhoods first.
+
+### Built-in Neighborhoods (`mister-rogers.neighborhood`)
+
+There are a lot of common problem types that arise in optimization problems, and Mister Rogers comes with many built-in neighborhoods to make it easy to tweak your solutions into new solutions. One way to think about a neighborhood is that it has:
+
+* A label for each possible move
+* A function that can apply the move to the solution to get another solution
+
+Built-in neighborhoods label their moves by returning typed `defrecord` moves that implement `n/apply-move` and `n/move-type` (which returns the record type as a keyword), so they are fast, self-documenting via keyword destructuring, and compose effortlessly.
+
+#### Permutation / Vector Neighborhoods (when solutions are vectors)
+* `n/swap` — swaps two indices `i < j`. Move: `#Swap {:i i :j j}` (move-type is `:swap`).
+* `n/two-opt` — reverses contiguous subsequence `i..j` (`i < j`). Move: `#TwoOpt {:i i :j j}` (move-type is `:two-opt`).
+* `n/two-opt-circular` — reverses subsequence `i..j`, wrapping around the end of the vector when `i > j` (ideal for cyclic tours like TSP). Move: `#TwoOptCircular {:i i :j j}` (move-type is `:two-opt-circular`).
+* `n/insert` — removes the element at `from` and inserts it at `to`. Move: `#Insert {:from from :to to}` (move-type is `:insert`).
+
+#### Subset Neighborhoods (when solutions are Clojure sets `#{...}`)
+* `(n/subset-swap domain)` — fixed-size swap: removes one selected item and adds one unselected item from `domain`. Move: `#SubsetSwap {:add x :remove y}` (move-type is `:subset-swap`).
+* `(n/subset-perturbation domain {:min-size lo :max-size hi})` — adds, removes, or swaps items while respecting size bounds. Moves: `#SubsetAdd {:add x}`, `#SubsetRemove {:remove y}`, `#SubsetSwap {:add x :remove y}` (move-type is `:subset-add`, `:subset-remove`, or `:subset-swap` respectively).
+
+#### Discrete Assignment Neighborhoods (when solutions are maps `{k v}` or vectors `[v0 v1 ...]`)
+* `(n/single-assign domain-or-fn)` — changes one key/index to a different valid value (`domain-or-fn` may be a collection of values shared by all keys, a map `{k valid-vals}`, or `(fn [k] valid-vals)`). Move: `#Assign {:k k :val v}` (move-type is `:assign`).
+* `n/pair-swap` — swaps the values of two keys/indices. Move: `#PairSwap {:k1 k1 :k2 k2}` (move-type is `:pair-swap`).
+
+### Combining Neighborhoods (`n/combine` and `n/combine-uniform`)
+
+Because built-in moves know how to apply themselves, you can combine any neighborhoods into a single neighborhood:
+
+```clojure
+;; Equal probability of picking a swap or an insert (50/50):
+(n/combine [n/swap n/insert])
+
+;; Custom sampling weights (70% single-assign, 30% pair-swap):
+(n/combine {(n/single-assign all-slots) 0.7
+            n/pair-swap                 0.3})
+
+;; Uniform across ALL individual moves (weighted proportionally to each neighborhood's move count):
+(n/combine-uniform [n/swap n/insert])
+```
+
+`n/combine-uniform` uses each neighborhood's exact move count (an $O(1)$ formula on all built-in neighborhoods, or an optional `:num-moves (fn [sol] ...)` on custom neighborhoods, falling back to `(count (all-moves sol))`) so every individual move across the union is equally likely to be chosen.
+
+Both `n/combine` and `n/combine-uniform` work with **any** neighborhood — built-in neighborhoods, custom move-based maps (`{:random-move ... :apply-move ...}`), and quick-prototype neighbor maps (`{:random-neighbor ...}`) alike — automatically dispatching each move to the right `:apply-move` function while still passing your original move values to functions that take moves (e.g., `:score-delta` and `:tabu`).
+
+If you write a function that operates on moves for a combined neighborhood, you can dispatch cleanly using `(n/move-type move)`. As an example, we'll see soon that sometimes it is more efficient to score a neighbor solution by computing how the move will *change* the score, rather than applying the move and then scoring the result. This is done with the `:score-delta` option, and is a perfect example of when you might want to use `n/move-type`:
+
+```clojure
+:score-delta (fn [move sol cur-score]
+               (case (n/move-type move)
+                 :assign    (assign-delta move sol cur-score)
+                 :pair-swap (pair-swap-delta move sol cur-score)))
+```
+
+### Writing Custom Neighborhoods
+
+When your problem has domain-specific structure (like multi-route vehicle routing or tree edits), writing a custom neighborhood takes just a plain map.
+
+#### Quick Prototyping Shorthand (No Move Type Needed)
+
+If you just want to experiment without inventing a move representation or writing `:score-delta` yet, return neighboring solutions directly:
+
+```clojure
+{:random-neighbor (fn [sol] ...)   ;; needed by Random Descent, SA, Parallel Tempering, VNS shaking
+ :all-neighbors   (fn [sol] ...)}  ;; needed by Steepest Descent, Tabu, VND
+```
+
+You only need to provide `:random-neighbor` or `:all-neighbors`, not both, depending on which strategy you are using.
+
+#### Full Move-Based Neighborhood (Supports `:score-delta` and Attribute Tabu)
+
+A move can be **any Clojure value** (a map, vector, keyword, or your own `defrecord`). If you plan to combine your custom neighborhood with others and dispatch via `(n/move-type move)`, you can include an optional `:move-type` keyword on the neighborhood map (attached as metadata on returned moves, which works for any metadata-supporting move value like vectors, maps, sets, or records):
+
+```clojure
+(def double-bridge-neighborhood
+  {:move-type   :double-bridge
+   :random-move (fn [tour]
+                  ;; pick 4 sorted cut points [a b c d]
+                  (let [[a b c d] (sort (take 4 (rng/shuffle (range (count tour)))))]
+                    [a b c d]))
+   :apply-move  (fn [[a b c d] tour]
+                  (vec (concat (subvec tour 0 a)
+                               (subvec tour c d)
+                               (subvec tour b c)
+                               (subvec tour a b)
+                               (subvec tour d))))})
+```
+
+You only need to provide `:random-move` or `:all-moves`, not both, depending on the strategies you intend to use — Mister Rogers will give you a clear error message upfront if a strategy requires one you didn't supply.
 
 ---
 
@@ -211,9 +304,7 @@ It runs several search "replicas" concurrently across your CPU cores at differen
               :stop         {:max-runtime [10 :seconds]}})
 ```
 
-Historically, the biggest annoyance with temperature-based algorithms (Parallel Tempering and Simulated Annealing) is choosing `:min-temp` and `:max-temp`, since good values depend completely on the numeric scale of your objective function.
-
-In Mister Rogers, if you omit `:min-temp` and `:max-temp` (or `:temp` for `:metropolis`), Mister Rogers automatically calibrates them for you by sampling random moves from initial solutions before starting the search. The calibrated values are reported in `:calibrated-temps` in the result map if you ever want to inspect or tune them manually.
+Parallel tempering is a temperature-based algorithm, and the options map also takes the keywords `:min-temp` and `:max-temp`. However, choosing good values for min-temp and max-temp can be a challenge, since good values depend completely on the numeric scale of your objective function. To make this easier, in Mister Rogers, if you omit `:min-temp` and `:max-temp` (or `:temp` for `:metropolis`), Mister Rogers automatically calibrates them for you by sampling random moves from initial solutions before starting the search. The calibrated values are reported in `:calibrated-temps` in the result map if you ever want to inspect or tune them manually.
 
 ### Simulated Annealing (`:simulated-annealing`) and Metropolis (`:metropolis`)
 
@@ -234,20 +325,20 @@ Tabu Search is especially strong on problems with medium-sized neighborhoods lik
               :stop         {:max-runtime [10 :seconds]}})
 ```
 
-Pass `:first-improvement? true` to use JAMES's `FirstImprovementTabuSearch`, which accepts the first improving non-tabu neighbor it finds instead of scanning the whole neighborhood on every step.
+Pass `:first-improvement? true` and the search strategy will accept the first improving non-tabu neighbor it finds instead of scanning the whole neighborhood on every step.
 
 #### Configuring Tabu Memory: `:tabu-size` and `:tabu`
 
 A fixed `:tabu-size` (say `12`) keeps items forbidden for 12 steps. You can also pass a `[min max]` range like `:tabu-size [8 12]` to assign each recorded entry a **randomized tenure** in that range (the key trick behind Taillard's *Robust Tabu Search*, which prevents accidental synchronization with fixed-length cycles).
 
-The `:tabu` key controls *what* is remembered as forbidden, offering four levels that let you trade off conciseness against speed:
+The `:tabu` key controls *what* is remembered as forbidden, offering five forms with different conciseness/speed tradeoffs. Conceptually, when we accept a move, we want to *record* as tabu some attributes of the solution we're moving *from*, and when considering our next move, we want to *check* against our tabu list those attributes in the candidate solution we're moving *to*. In theory, we can always do the tabu check phase by applying each candidate move, computing the attributes on the resulting solution, and then checking those attributes against the tabu list. However, for many problems, it is not efficient to apply every move to the current solution. This is why there are so many variations on what `:tabu` accepts - for efficiency we sometimes need to compute the tabu attributes without applying the move.
 
-1. **Omitted (default — Full-Solution Memory)**
-   Forbids revisiting any of the last `:tabu-size` *complete* solutions. Zero configuration, works on any problem. Conceptually equivalent to recording the solution you just left and checking whether a candidate move would land on a remembered solution.
-   *Limitation:* Checking requires applying each candidate move, and forbidding only exact full solutions is weaker at preventing oscillation than forbidding move attributes.
+1. **:tabu key omitted (default — Full-Solution Memory)**
+   Forbids revisiting any of the last `:tabu-size` solutions visited. Zero configuration, works on any problem. Conceptually equivalent to recording the solution you just left as tabu and checking whether a candidate move would land on a remembered solution.
+   *Limitation:* Checking requires applying each candidate move; forbidding repeated full solutions can be weaker at preventing oscillation than forbidding specific move attributes.
 
-2. **1-arity function `(fn [move] ...)` — Move-Only Attributes (Fast, No `apply-move`)**
-   Returns a collection of Clojure values (attributes) extracted solely from `move`. Because it never needs the resulting solution, Mister Rogers **never calls `apply-move`** while scanning candidate moves.
+2. **1-arity function `(fn [move] ...)` — Tabu Move Attributes (Fast, No `apply-move`)**
+   Returns a collection of Clojure values (attributes) extracted solely from `move` to be recorded/checked as tabu. Great for any problem type where the tabu attributes can be described just from knowing the move. Because it doesn't use the resulting solution, Mister Rogers **never needs to call `apply-move`** while scanning candidate moves.
    ```clojure
    ;; Subset selection: don't add or remove the same item again for 10 steps
    {:strategy     :tabu
@@ -256,8 +347,9 @@ The `:tabu` key controls *what* is remembered as forbidden, offering four levels
     :tabu         (fn [{:keys [add remove]}] [add remove])}
    ```
 
-3. **2-arity function `(fn [move sol] ...)` — Unified Attributes (Concise, Works for Directed Rules)**
-   When recording an accepted move, `sol` is the solution moved *from* (`prev-sol`). When checking a candidate move, `sol` is the solution it would move *to* (`next-sol`). This single function handles both symmetric and **directed** rules cleanly:
+3. **2-arity function `(fn [move sol] ...)` — Tabu Move/Solution Attributes (Natural way to express many tabu rules)**
+   The 2-arity function is for the common case where you want to *record* tabu attributes derived from the move and solution you are moving from, and *check* tabu attributes derived from the move and the solution you are considering moving to.
+   Your function takes `move` and `sol`. When recording an accepted move's tabu attributes, `sol` is the solution moved *from*. When checking a candidate move, `sol` is the solution it would move *to*.
    ```clojure
    ;; Keyboard layout (QAP): if key A leaves slot i and B leaves slot j,
    ;; forbid moving A back into i or B back into j, while allowing them to move elsewhere.
@@ -266,10 +358,14 @@ The `:tabu` key controls *what* is remembered as forbidden, offering four levels
     :tabu-size    [8 12]
     :tabu         (fn [{:keys [i j]} sol] [[(sol i) i] [(sol j) j]])}
    ```
-   *Performance note:* Because checking passes `next-sol`, Mister Rogers calls `apply-move` on each candidate move. That's very cheap (~50–100 ns) for $O(1)$ persistent-vector swaps or map `assoc`s, but slow for $O(n)$ moves like 2-opt reversals.
+   In the above example, suppose key A is in slot i and key B is in slot j, and we swap i and j. Recording runs the `:tabu` fn on the solution moved from (where A is at i, B at j), storing `[A i]` and `[B j]` in the tabu list. Checking runs the `:tabu` fn on the candidate solution moved to, so any future swap that would put A back into slot i or B back into slot j (producing `[A i]` or `[B j]` among its collection of attributes to check) is blocked.
+   *Performance note:* This 2-arity function is suitable for describing many tabu rules, but performance is dependent on how efficient it is to apply moves to the solution, because Mister Rogers will need to call `apply-move` on each candidate move. That's very cheap (~50–100 ns) for $O(1)$ persistent-vector swaps or map `assoc`s, but slow for $O(n)$ moves like 2-opt reversals.
 
-4. **Directed map `{:record ..., :check ...}` — Fast Directed Attributes (No `apply-move`)**
-   When you want directed rules *without* calling `apply-move` on every candidate move, provide `:record` (called with `[move prev-sol]`) and `:check` (called with `[move cur-sol]`, *before* the move is applied):
+4. **Tabu record/check map `{:record ..., :check ...}` — Tabu Attributes without applying move**
+   When it is not efficient to apply every move to the solution, we split the tabu process into two phases: recording the tabu attributes and checking the tabu attributes.
+   The `:record` function takes a move and the solution you're moving from, and returns a collection of the attributes of that move/solution you want to record as tabu.
+   The `:check` function also takes a move and the solution you're moving from, but its purpose is to return a collection of the attributes of the solution you're moving to, which need to be checked against the tabu list. Use this when you have a way to derive the tabu attributes of the candidate solution from the move and previous solution without actually applying the move.
+
    ```clojure
    ;; Same Keyboard layout (QAP) rule, with zero apply-move allocations during checking:
    {:strategy     :tabu
@@ -281,7 +377,7 @@ The `:tabu` key controls *what* is remembered as forbidden, offering four levels
 
 5. **Custom State Machine `{:init ..., :tabu? ..., :register ...}` — Full Control**
    For advanced algorithms like **Reactive Tabu Search** (dynamically growing/shrinking tenure when revisits occur) or partial-overlap rules, supply a pure functional state machine:
-   * `:init` — initial immutable memory state (e.g. `{:step 0 :expires {}}`), reset automatically on restart.
+   * `:init` — initial immutable memory state (e.g. `{:step 0 :expires {}}`).
    * `:tabu?` — `(fn [mem move cur-sol] ...)` returning a boolean.
    * `:register` — `(fn [mem move prev-sol new-sol] ...)` returning the next `mem` state.
 
@@ -289,15 +385,20 @@ The `:tabu` key controls *what* is remembered as forbidden, offering four levels
 
 Sometimes a single kind of move isn't enough — small moves are fast for fine-tuning, while larger moves are needed to jump out of local optima.
 
-* **Variable Neighbourhood Descent (`:vnd`)** — Runs Steepest Descent on the first neighborhood until stuck, then tries the second neighborhood (jumping back to the first whenever an improvement is found), and so on:
+* **Variable Neighbourhood Descent (`:vnd`)** — Deterministic descent across a sequence of neighborhoods (`k = 0, 1, ...`). Starting at `k = 0`, it evaluates all moves in `(neighborhoods k)` and accepts the best improving move. Whenever an improvement is found, it **resets `k = 0`**; when `(neighborhoods k)` has no improving move, it advances to `k + 1`. Once `k` moves past the last neighborhood without finding any improvement, `:vnd` terminates automatically (so `:stop` is optional):
   ```clojure
   (mr/optimize tsp-problem
                {:strategy      :vnd
-                :neighborhoods [n/swap n/insert n/two-opt-circular]
-                :stop          {:max-runtime [10 :seconds]}})
+                :neighborhoods [n/swap n/insert n/two-opt-circular]})
   ```
 
-* **Variable Neighbourhood Search (`:vns`)** — Repeatedly "shakes" the current best solution using progressively larger `:shaking` neighborhoods, then runs a nested `:local-search` to polish the shaken solution:
+* **Variable Neighbourhood Search (`:vns`)** — Alternates random perturbation ("shaking") with a nested `:local-search` (such as `:steepest-descent` or `:vnd`), tracking a shaking index `s` starting at `0`. On each step:
+  1. **Shake**: Takes a copy of the current solution and applies **one random move** from `(shaking s)`.
+  2. **Local search**: Runs `:local-search` to completion starting from that shaken solution, producing `candidate`.
+  3. **Accept or advance**:
+     * If `candidate` is valid and strictly better than the current solution, accept it as the new current/best solution and **reset `s = 0`** (returning to the smallest shaking neighborhood).
+     * Otherwise, discard `candidate` (keeping the old current solution) and **increment `s` to `s + 1`** (trying a larger shake on the next step).
+  4. **Wrap around**: If `s` reaches the end of `:shaking`, it wraps back to `s = 0` and keeps trying fresh random shakes until your `:stop` criterion triggers.
   ```clojure
   (mr/optimize tsp-problem
                {:strategy     :vns
@@ -325,7 +426,7 @@ Sometimes a single kind of move isn't enough — small moves are fast for fine-t
 ### Baselines: `:random-search` and `:exhaustive`
 
 * **`:random-search`** — Repeatedly calls `:init` and tracks the best random solution. Useful as a sanity check to verify your neighborhood search is actually outperforming random guessing!
-* **`:exhaustive`** — Evaluates every solution in `:solutions-seq` to find the proven global optimum on tiny test instances (great for verifying your `:score` and `:score-delta`).
+* **`:exhaustive`** — Ignores neighborhood completely. Instead, evaluates every solution in `:solutions-seq` to find the proven global optimum on tiny test instances (great for verifying your `:score` function).
 
 ### Comparing Strategies Side-by-Side (`mr/compare-strategies`)
 
@@ -349,91 +450,6 @@ Because every strategy accepts the exact same problem map, `mr/compare-strategie
 
 ---
 
-## Neighborhoods and Moves
-
-### Built-in Neighborhoods (`mister-rogers.neighborhood`)
-
-Built-in neighborhoods return typed `defrecord` moves that implement `apply-move` and `n/move-type`, so they are fast, self-documenting via keyword destructuring, and compose effortlessly.
-
-#### Permutation / Vector Neighborhoods (solutions are vectors)
-* `n/swap` — swaps two indices `i < j`. Move: `->Swap {:i i :j j}` (`move-type` `:swap`).
-* `n/two-opt` — reverses contiguous subsequence `i..j` (`i < j`). Move: `->TwoOpt {:i i :j j}` (`move-type` `:two-opt`).
-* `n/two-opt-circular` — reverses subsequence `i..j`, wrapping around the end of the vector when `i > j` (ideal for cyclic tours like TSP). Move: `->TwoOptCircular {:i i :j j}` (`move-type` `:two-opt-circular`).
-* `n/insert` — removes the element at `from` and inserts it at `to`. Move: `->Insert {:from from :to to}` (`move-type` `:insert`).
-
-#### Subset Neighborhoods (solutions are Clojure sets `#{...}`)
-* `(n/subset-swap domain)` — fixed-size swap: removes one selected item and adds one unselected item from `domain`. Move: `->SubsetSwap {:add x :remove y}` (`move-type` `:subset-swap`).
-* `(n/subset-perturbation domain {:min-size lo :max-size hi})` — adds, removes, or swaps items while respecting size bounds. Moves: `->SubsetAdd {:add x}`, `->SubsetRemove {:remove y}`, `->SubsetSwap {:add x :remove y}`.
-
-#### Discrete Assignment Neighborhoods (solutions are maps `{k v}` or vectors `[v0 v1 ...]`)
-* `(n/single-assign domain-or-fn)` — changes one key/index to a different valid value (`domain-or-fn` may be a collection of values shared by all keys, a map `{k valid-vals}`, or `(fn [k] valid-vals)`). Move: `->Assign {:k k :val v}` (`move-type` `:assign`).
-* `n/pair-swap` — swaps the values of two keys/indices. Move: `->PairSwap {:k1 k1 :k2 k2}` (`move-type` `:pair-swap`).
-
-### Combining Neighborhoods (`n/combine` and `n/combine-uniform`)
-
-Because built-in moves know how to apply themselves, you can combine any neighborhoods into a single neighborhood:
-
-```clojure
-;; Equal probability of picking a swap or an insert (50/50):
-(n/combine [n/swap n/insert])
-
-;; Custom sampling weights (70% single-assign, 30% pair-swap):
-(n/combine {(n/single-assign all-slots) 0.7
-            n/pair-swap                 0.3})
-
-;; Uniform across ALL individual moves (weighted proportionally to each neighborhood's move count):
-(n/combine-uniform [n/swap n/insert])
-```
-
-`n/combine-uniform` uses each neighborhood's exact move count (an $O(1)$ formula on all built-in neighborhoods, or an optional `:num-moves (fn [sol] ...)` on custom neighborhoods, falling back to `(count (all-moves sol))`) so every individual move across the union is equally likely to be chosen.
-
-Both `n/combine` and `n/combine-uniform` work with **any** neighborhood — built-in neighborhoods, custom move-based maps (`{:random-move ... :apply ...}`), and quick-prototype neighbor maps (`{:random-neighbor ...}`) alike — automatically dispatching each move to the right `:apply` function while still passing your original move values to `:score-delta` and `:tabu`.
-
-If you write a `:score-delta` for a combined neighborhood, dispatch cleanly using `(n/move-type move)`:
-
-```clojure
-:score-delta (fn [move sol cur-score]
-               (case (n/move-type move)
-                 :assign    (assign-delta move sol cur-score)
-                 :pair-swap (pair-swap-delta move sol cur-score)))
-```
-
-### Writing Custom Neighborhoods
-
-When your problem has domain-specific structure (like multi-route vehicle routing or tree edits), writing a custom neighborhood takes just a plain map.
-
-#### Quick Prototyping Shorthand (No Move Type Needed)
-
-If you just want to experiment without inventing a move representation or writing `:score-delta` yet, return neighboring solutions directly:
-
-```clojure
-{:random-neighbor (fn [sol] ...)   ;; needed by Random Descent, SA, Parallel Tempering, VNS shaking
- :all-neighbors   (fn [sol] ...)}  ;; needed by Steepest Descent, Tabu, VND
-```
-
-#### Full Move-Based Neighborhood (Supports `:score-delta` and Attribute Tabu)
-
-A move can be **any Clojure value** (a map, vector, keyword, or your own `defrecord`). If you plan to combine your custom neighborhood with others and dispatch via `(n/move-type move)`, you can include an optional `:move-type` keyword on the neighborhood map (attached as metadata on returned moves, which works for any metadata-supporting move value like vectors, maps, sets, or records):
-
-```clojure
-(def double-bridge-neighborhood
-  {:move-type   :double-bridge
-   :random-move (fn [tour]
-                  ;; pick 4 sorted cut points [a b c d]
-                  (let [[a b c d] (sort (take 4 (rng/shuffle (range (count tour)))))]
-                    [a b c d]))
-   :apply       (fn [[a b c d] tour]
-                  (vec (concat (subvec tour 0 a)
-                               (subvec tour c d)
-                               (subvec tour b c)
-                               (subvec tour a b)
-                               (subvec tour d))))})
-```
-
-You only need to provide `:random-move` or `:all-moves` for the strategies you intend to use — Mister Rogers will give you a clear error message upfront if a strategy requires one you didn't supply.
-
----
-
 ## Hard and Soft Constraints
 
 Many problems have rules that **must never be broken** (*hard constraints*) alongside preferences that **carry a cost when broken** (*soft constraints*).
@@ -446,7 +462,7 @@ Consider scheduling conference talks into time slots (where a solution is a map 
 (def conference-problem
   {:goal  :minimize
    :init  (conference-init talks rooms times)
-   :score (fn [sched] 0.0) ;; purely driven by soft constraint penalties
+   :score (fn [sched] 0) ;; purely driven by soft constraint penalties
    :hard-constraints
    [{:name  :no-room-double-booking
      :check (fn [sched] (apply distinct? (vals sched)))}
@@ -454,9 +470,9 @@ Consider scheduling conference talks into time slots (where a solution is a map 
      :check (fn [sched] (every? speaker-available? sched))}]
    :soft-constraints
    [{:name    :same-track-conflict
-     :penalty (fn [sched] (* 50.0 (count-track-conflicts talks sched)))}
+     :penalty (fn [sched] (* 50 (count-track-conflicts talks sched)))}
     {:name    :room-capacity
-     :penalty (fn [sched] (* 20.0 (total-seat-overflow talks rooms sched)))}]})
+     :penalty (fn [sched] (* 20 (total-seat-overflow talks rooms sched)))}]})
 ```
 
 * **Hard constraints** use `:check` (returning truthy/falsy). Neighbors that violate any hard constraint are rejected immediately, so any non-nil `:solution` returned by Mister Rogers is guaranteed to satisfy every hard constraint.
@@ -517,7 +533,7 @@ Instead of returning a bare number from `:score` and `:score-delta`, simply retu
 
 Mister Rogers automatically extracts `:value` for JAMES while passing your full evaluation map back as `cur-eval` on the next step!
 
-*(For squeezing out even more speed — primitive `double[][]` arrays, `deftype` moves, and avoiding boxing — see the upcoming Advanced Performance Tuning guide.)*
+*(For squeezing out even more speed — primitive `double[][]` arrays, `deftype` moves, `:replica-steps` tuning, and avoiding boxing — see the [Advanced Performance Tuning Guide](PERFORMANCE.md).)*
 
 ---
 
@@ -579,9 +595,10 @@ Lifecycle callbacks can be passed in `opts` to both `mr/optimize` (useful for wa
 * `:neighborhood` — built-in or custom neighborhood map (inherited by stages in `:piped` / `:vns`).
 * `:neighborhoods` — vector of neighborhoods (for `:vnd`).
 * `:shaking`, `:local-search` — shaking neighborhoods and nested search opts (for `:vns`).
+* `:solutions-seq` — seq of all solutions (for `:exhaustive`)
 * `:stages` — vector of nested search opts (for `:piped`).
-* `:replicas`, `:min-temp`, `:max-temp`, `:temp`, `:cooling` — temperature options for `:parallel-tempering`, `:simulated-annealing`, `:metropolis` (temperatures auto-calibrate when omitted).
-* `:tabu-size` (int or `[min max]`), `:tabu` (1-arity fn, 2-arity fn, `{:record :check}`, or `{:init :tabu? :register}`), `:first-improvement?` — options for `:tabu`.
+* `:replicas`, [`:replica-steps`](PERFORMANCE.md#6-tuning-multi-core-parallel-tempering), `:min-temp`, `:max-temp`, `:temp`, `:cooling` — temperature options for `:parallel-tempering`, `:simulated-annealing`, `:metropolis` (temperatures auto-calibrate when omitted).
+* `:tabu-size` (int or `[min max]`), `:tabu` (omit, 1-arity fn, 2-arity fn, `{:record :check}`, or `{:init :tabu? :register}`), `:first-improvement?` — options for `:tabu`.
 * `:stop` — map of `:max-runtime`, `:max-time-without-improvement`, `:max-steps`, `:max-steps-without-improvement`, `:min-delta`, `:target-score` (bare numbers for time criteria default to seconds).
 * `:history?` — boolean (default `true`).
 * `:progress?`, `:on-start`, `:on-best`, `:on-step`, `:on-stop` — observers.
@@ -591,17 +608,26 @@ Lifecycle callbacks can be passed in `opts` to both `mr/optimize` (useful for wa
 * Permutations / vectors: `n/swap`, `n/two-opt`, `n/two-opt-circular`, `n/insert`.
 * Subsets: `(n/subset-swap domain)`, `(n/subset-perturbation domain {:min-size ... :max-size ...})`.
 * Assignments (maps or vectors): `(n/single-assign domain-or-fn)`, `n/pair-swap`.
-* Combinators & helpers: `(n/combine coll-or-weighted-map)`, `(n/combine-uniform coll)`, `(n/move-type move)`.
+* Combinators & helpers: `(n/combine coll-or-weighted-map)`, `(n/combine-uniform coll)`, `(n/apply-move move sol)`, `(n/move-type move)`.
 
 ### Thread-Safe Random Utilities (`mister-rogers.random`)
 
-* `ThreadLocalRandom`-backed equivalents of `clojure.data.generators` (`uniform`, `double`, `rand-nth`, `shuffle`, `weighted`, etc.) safe for multi-threaded strategies like `:parallel-tempering`.
+* `ThreadLocalRandom`-backed equivalents of `clojure.data.generators` (`uniform`, `rand-double`, `rand-nth`, `shuffle`, `weighted`, etc.) safe for multi-threaded strategies like `:parallel-tempering`.
 
 ---
+
+## Additional Documentation
+
+* [Demos & Case Studies](DEMOS.md) — walkthroughs of all five runnable examples (TSP, Core Subset Selection, Keyboard Layout QAP, Conference Timetabling, and Maximum Clique), explaining the problem structure, data representation, chosen strategies, and observed results.
+* [Advanced Performance Tuning](PERFORMANCE.md) — measuring throughput, partial & stateful deltas, primitive arrays, zero-allocation `deftype` moves, `:replica-steps` tuning for Parallel Tempering, and manual temperature calibration.
 
 ## Acknowledgements
 
 Mister Rogers is built on top of the [JAMES](https://www.jamesframework.org/) (*JAva MEtaheuristics Search*) framework created by Herman De Beukelaer and Ghent University.
+
+## AI Disclosure
+
+Mostly programmed by Gemini Neon, with design input from me.
 
 ## License
 

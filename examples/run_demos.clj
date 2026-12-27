@@ -19,8 +19,9 @@
 
   (println "\n=== 3. Keyboard Layout QAP (30 keys, 1s per run x 2 runs) ===")
   (let [r (kb/demo 1)]
-    (println (format "  qwerty=%.1f  robust-tabu=%.1f  parallel-tempering=%.1f"
-                     (double (:qwerty-score r)) (double (:tabu-score r)) (double (:pt-score r))))
+    (println (format "  qwerty=%.1f  dvorak=%.1f  colemak=%.1f  robust-tabu=%.1f  parallel-tempering=%.1f"
+                     (double (:qwerty-score r)) (double (:dvorak-score r)) (double (:colemak-score r))
+                     (double (:tabu-score r)) (double (:pt-score r))))
     (println "  Best layout:")
     (doseq [row (:best-layout r)]
       (println "   " row)))

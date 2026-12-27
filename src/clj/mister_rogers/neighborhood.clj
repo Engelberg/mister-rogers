@@ -6,8 +6,14 @@
            [java.util.concurrent ThreadLocalRandom]))
 
 ;; ---------------------------------------------------------------------------
-;; Public helper
+;; Public helpers
 ;; ---------------------------------------------------------------------------
+
+(defn apply-move
+  "Applies a move (built-in record, BoundMove, ReplaceMove, or custom IMove)
+   to `solution`, returning the resulting neighbor solution."
+  [move solution]
+  (p/apply-move move solution))
 
 (defn move-type
   "Returns the move-type keyword for a move (e.g. :swap, :two-opt, :two-opt-circular,
@@ -143,7 +149,7 @@
   p/IMoveType
   (move-type [_] :replace))
 
-;; Internal wrapper move for custom {:apply ...} neighborhoods so they compose
+;; Internal wrapper move for custom {:apply-move ...} neighborhoods so they compose
 ;; seamlessly in n/combine and n/combine-uniform while unwrapping cleanly for
 ;; :score-delta and :tabu.
 (deftype BoundMove [move apply-fn]
@@ -545,12 +551,12 @@
     neigh
 
     (map? neigh)
-    (let [{:keys [random-move all-moves apply num-moves move-type
+    (let [{:keys [random-move all-moves apply-move num-moves move-type
                   random-neighbor all-neighbors]} neigh
-          move-based? (or random-move all-moves apply)
+          move-based? (or random-move all-moves apply-move)
           neighbor-based? (or random-neighbor all-neighbors)]
       (when (and move-based? neighbor-based?)
-        (throw (ex-info "Neighborhood map cannot mix move-based (:random-move/:all-moves/:apply) and neighbor-based (:random-neighbor/:all-neighbors) keys"
+        (throw (ex-info "Neighborhood map cannot mix move-based (:random-move/:all-moves/:apply-move) and neighbor-based (:random-neighbor/:all-neighbors) keys"
                         {:keys (keys neigh)})))
       (when-not (or move-based? neighbor-based?)
         (throw (ex-info "Neighborhood map must provide :random-move/:all-moves or :random-neighbor/:all-neighbors"
@@ -580,11 +586,11 @@
             (random-move [_ sol]
               (when-not random-move
                 (throw (ex-info "Neighborhood does not define :random-move" {:neighborhood neigh})))
-              (wrap-custom-move (random-move sol) apply move-type))
+              (wrap-custom-move (random-move sol) apply-move move-type))
             (all-moves [_ sol]
               (when-not all-moves
                 (throw (ex-info "Neighborhood does not define :all-moves" {:neighborhood neigh})))
-              (map #(wrap-custom-move % apply move-type) (all-moves sol)))
+              (map #(wrap-custom-move % apply-move move-type) (all-moves sol)))
             (num-moves [_ sol]
               (cond
                 num-moves (long (num-moves sol))
