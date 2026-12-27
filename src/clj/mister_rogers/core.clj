@@ -1,300 +1,284 @@
 (ns mister-rogers.core
-  (:refer-clojure :exclude [cond count nth])
-  (:require [better-cond.core :refer [cond defnc defnc-]]
-            [medley.core :as medley]
-            [com.rpl.specter :as specter
-             :refer [ALL NONE ATOM keypath select-any transform setval]]
-            [taoensso.timbre :as timbre
-             :refer [log  trace  debug  info  warn  error  fatal  report
-                     logf tracef debugf infof warnf errorf fatalf reportf
-                     spy get-env]]
-            [mister-rogers.protocols :as mrp]
-            [mister-rogers.criteria :as crit]
-            [mister-rogers.wrappers :as w]
-            [primitive-math :as pm])
-  (:import org.jamesframework.core.search.algo.RandomDescent
-           org.jamesframework.core.search.Search
-           org.jamesframework.core.search.LocalSearch
-           org.jamesframework.core.search.NeighbourhoodSearch
-           org.jamesframework.core.search.status.SearchStatus
-           org.jamesframework.core.problems.Problem
-           org.jamesframework.core.problems.GenericProblem
-           org.jamesframework.core.search.neigh.Neighbourhood           
-           org.jamesframework.core.problems.sol.RandomSolutionGenerator
-           org.jamesframework.core.search.stopcriteria.StopCriterion
-           org.jamesframework.core.search.stopcriteria.MaxRuntime
-           org.jamesframework.core.search.stopcriteria.MaxTimeWithoutImprovement
-           org.jamesframework.core.search.stopcriteria.MaxSteps
-           org.jamesframework.core.search.stopcriteria.MaxStepsWithoutImprovement
-           org.jamesframework.core.search.stopcriteria.MinDelta
-           org.jamesframework.core.search.listeners.SearchListener
-           java.util.concurrent.TimeUnit
-           org.jamesframework.core.problems.objectives.evaluations.SimpleEvaluation
-           org.jamesframework.core.problems.objectives.evaluations.Evaluation
-           org.jamesframework.core.problems.constraints.validations.Validation
-           org.jamesframework.core.problems.constraints.validations.PenalizingValidation
-           org.jamesframework.core.search.algo.ParallelTempering
-           org.jamesframework.core.search.neigh.Move
-           io.github.engelberg.mister_rogers.Solution
-           java.util.concurrent.ThreadLocalRandom))
+  "Declarative local neighborhood search for Clojure, built on JAMES."
+  (:refer-clojure :exclude [await])
+  (:require [mister-rogers.james :as james])
+  (:import [clojure.lang IDeref IRef]
+           [io.github.engelberg.mister_rogers Solution]
+           [java.io Closeable]
+           [java.util Date]
+           [org.jamesframework.core.search Search]
+           [org.jamesframework.core.search.listeners SearchListener]))
 
-;; Creating Objective classes
+;; ---------------------------------------------------------------------------
+;; Validation helpers
+;; ---------------------------------------------------------------------------
 
-(deftype Objective [^boolean minimizing? evaluate]
-  org.jamesframework.core.problems.objectives.Objective
-  (isMinimizing [this] minimizing?)
-  (evaluate [this solution data]
-    (w/wrap-evaluation (evaluate (.-o ^Solution solution) data))))
+(defn- validate-blocking-stop! [opts]
+  (let [strategy (or (:strategy opts) :random-descent)
+        stop-map (:stop opts)]
+    (cond
+      (= strategy :piped)
+      (when (empty? stop-map)
+        (doseq [stage (:stages opts)]
+          (let [st-strat (or (:strategy stage) :random-descent)]
+            (when (and (contains? james/non-terminating-strategies st-strat)
+                       (empty? (:stop stage)))
+              (throw (ex-info (str "Blocking mr/optimize requires :stop on non-terminating :piped stage " st-strat)
+                              {:stage stage}))))))
 
-(deftype ObjectiveDelta [^boolean minimizing? evaluate evaluate-delta]
-  org.jamesframework.core.problems.objectives.Objective
-  (isMinimizing [this] minimizing?)
-  (evaluate [this solution data]
-    (w/wrap-evaluation (evaluate (.-o ^Solution solution) data)))
-  (evaluate [this move curSolution curEvaluation data]
-    (w/wrap-evaluation
-     (evaluate-delta
-      (w/.move ^mister_rogers.wrappers.WrapMove move)
-      (.-o ^Solution curSolution)
-      (w/unwrap-evaluation curEvaluation) data))))
+      (and (contains? james/non-terminating-strategies strategy)
+           (empty? stop-map))
+      (throw (ex-info (str "Blocking mr/optimize requires :stop for non-terminating strategy " strategy
+                           " (or use mr/optimize-async to stop manually with mr/stop!)")
+                      {:strategy strategy})))))
 
-;; Creating Problem classes
+;; ---------------------------------------------------------------------------
+;; State assembly & listener wiring
+;; ---------------------------------------------------------------------------
 
-(defn map->problem [{:keys [evaluate evaluate-delta objective minimizing? data
-                            solution-generator mandatory-constraints
-                            penalizing-constraints] :as init-map}]
-  (let [objective (if evaluate-delta
-                    (ObjectiveDelta. minimizing? evaluate evaluate-delta)
-                    (Objective. minimizing? evaluate))
-        random-solution-generator
-        (reify
-          RandomSolutionGenerator
-          (create [this rnd data]
-            (w/wrap-solution (solution-generator data))))
-        problem (GenericProblem. data objective random-solution-generator)]
-    (doseq [mc mandatory-constraints]
-      (.addMandatoryConstraint problem (w/wrap-constraint mc)))
-    (doseq [pc penalizing-constraints]
-      (.addPenalizingConstraint problem (w/wrap-constraint pc)))
-    problem))
+(defn- build-snapshot
+  [base-state ^Search search]
+  (let [live (if (= (:status base-state) :running)
+               (james/live-stats search)
+               {})]
+    (merge base-state live)))
 
-;; About constraints
-;; A constraint is either an implementation of Constraint protocol or
-;; a map {:name Any, :validate (fn [solution data]),
-;;        :validate-delta (fn [move cur-solution cur-validation data]) [optional]}
+(defn- attach-listeners!
+  [^Search search state-atom {:keys [minimizing? soft-entries]}
+   {:keys [history? progress? on-start on-best on-step on-stop]
+    :or {history? true}}]
+  (let [v-last-imp-ms (volatile! 0)]
+    (.addSearchListener
+     search
+     (reify SearchListener
+       (searchStarted [_ s]
+         (vreset! v-last-imp-ms 0)
+         (when on-start
+           (on-start (build-snapshot @state-atom s))))
+       (newBestSolution [_ s sol eval _val]
+         (let [now-ms (max 0 (.getRuntime s))
+               prev-ms (long @v-last-imp-ms)
+               delta-ms (max 0 (- now-ms prev-ms))
+               _ (vreset! v-last-imp-ms now-ms)
+               step (max 0 (.getSteps s))
+               sol-val (.-o ^Solution sol)
+               {:keys [score evaluation penalties]}
+               (james/extract-score-and-penalties eval minimizing? soft-entries)
+               entry (cond-> {:solution sol-val
+                              :score score
+                              :runtime-ms now-ms
+                              :delta-ms delta-ms
+                              :step step
+                              :timestamp (Date.)}
+                       (some? penalties) (assoc :penalties penalties))]
+           (swap! state-atom
+                  (fn [st]
+                    (cond-> (assoc st
+                                   :solution sol-val
+                                   :score score
+                                   :evaluation evaluation)
+                      (some? penalties) (assoc :penalties penalties)
+                      history? (update :history conj entry))))
+           (when progress?
+             (println (format "[t=%6.2fs | step=%d] new best score: %s"
+                              (/ (double now-ms) 1000.0) step (pr-str score)))
+             (flush))
+           (when on-best
+             (on-best entry))))
+       (stepCompleted [_ s _num-steps]
+         (when on-step
+           (on-step (build-snapshot @state-atom s))))
+       (searchStopped [_ s]
+         (let [final-stats (james/live-stats s)]
+           (swap! state-atom merge final-stats)
+           (when on-stop
+             (on-stop @state-atom))))))))
 
-;; Search Status
+(defn- attach-stage-callbacks! [built-stages problem-bundle]
+  (doseq [{:keys [^Search search opts]} built-stages]
+    (let [{:keys [progress? on-start on-best on-step on-stop]} opts]
+      (when (or progress? on-start on-best on-step on-stop)
+        (let [stage-atom (atom {:status :running :solution nil :score nil :history []})]
+          (attach-listeners! search stage-atom problem-bundle
+                             (assoc opts :history? false)))))))
 
-(def status-name {SearchStatus/IDLE :idle
-                  SearchStatus/INITIALIZING :initializing
-                  SearchStatus/RUNNING :running
-                  SearchStatus/TERMINATING :terminating
-                  SearchStatus/DISPOSED :disposed})
+;; ---------------------------------------------------------------------------
+;; SearchRun handle (IDeref + IRef + Closeable)
+;; ---------------------------------------------------------------------------
 
-;; Creating Search Listeners
+(declare stop!)
 
-(defmacro apply-fn-if-present [f & args]
-  `(when ~f (~f ~@args)))
+(deftype SearchRun [^Search search state-atom done-promise lifecycle-lock v-cancelled v-started]
+  IDeref
+  (deref [_]
+    (build-snapshot @state-atom search))
 
-(defn map->search-listener
-  "Optional keys:  
-  :search-started - (fn [search])
-  :search-stopped - (fn [search])
-  :new-best-solution - (fn [search] solution evaluation validation)
-  :new-current-solution - (fn [search] solution evaluation validation)
-  :step-completed - (fn [search num-steps])  
-  :status-changed - (fn [search search-status])"
-  [{:keys [search-started search-stopped new-best-solution new-current-solution
-           step-completed status-changed]}]
-  (reify SearchListener
-    (searchStarted [this search] (apply-fn-if-present search-started search))
-    (searchStopped [this search] (apply-fn-if-present search-stopped search))
-    (newBestSolution [this search solution evaluation validation]
-      (apply-fn-if-present
-       new-best-solution search solution evaluation validation))
-    (newCurrentSolution [this search solution evaluation validation]
-      (apply-fn-if-present
-       new-current-solution search solution evaluation validation))
-    (stepCompleted [this search num-steps]
-      (apply-fn-if-present step-completed num-steps))
-    (statusChanged [this search new-status]
-      (apply-fn-if-present status-changed search (status-name new-status)))))
+  IRef
+  (setValidator [_ vf] (.setValidator ^IRef state-atom vf))
+  (getValidator [_] (.getValidator ^IRef state-atom))
+  (getWatches [_] (.getWatches ^IRef state-atom))
+  (addWatch [this k f]
+    (.addWatch ^IRef state-atom k
+               (fn [wk _ old-v new-v]
+                 (f wk this old-v new-v)))
+    this)
+  (removeWatch [this k]
+    (.removeWatch ^IRef state-atom k)
+    this)
 
-;; Stop criteria
+  Closeable
+  (close [this]
+    (stop! this)))
 
-(def time-units {:days TimeUnit/DAYS
-                 :d TimeUnit/DAYS
-                 :hours TimeUnit/HOURS
-                 :h TimeUnit/HOURS
-                 :microseconds TimeUnit/MICROSECONDS 
-                 :milliseconds TimeUnit/MILLISECONDS
-                 :ms TimeUnit/MILLISECONDS                 
-                 :minutes TimeUnit/MINUTES
-                 :m TimeUnit/MINUTES
-                 :nanoseconds TimeUnit/NANOSECONDS 
-                 :seconds TimeUnit/SECONDS
-                 :s TimeUnit/SECONDS})
+(defn- initial-state-map [calibrated-temps history?]
+  (cond-> {:status :running
+           :solution nil
+           :score nil
+           :runtime-ms 0
+           :time-since-improvement-ms 0
+           :steps 0}
+    history? (assoc :history [])
+    (some? calibrated-temps) (assoc :calibrated-temps calibrated-temps)))
 
-(defnc max-runtime [^long time unit-kw]
-  (MaxRuntime. time (time-units unit-kw)))
+(defn- finalize-state! [state-atom ^Search search stopped-manually?]
+  (let [final-stats (james/live-stats search)
+        final-status (if stopped-manually? :stopped :done)]
+    (swap! state-atom
+           (fn [st]
+             (-> st
+                 (merge final-stats)
+                 (assoc :status final-status))))))
 
-(defnc max-steps [^long max-steps]
-  (MaxSteps. max-steps))
+;; ---------------------------------------------------------------------------
+;; Public API
+;; ---------------------------------------------------------------------------
 
-(defnc max-steps-without-improvement [^long max-steps-without-improvement]
-  (MaxStepsWithoutImprovement. max-steps-without-improvement))
+(defn optimize
+  "Runs a local neighborhood search synchronously until a stop criterion is met
+   (or a naturally terminating strategy like :steepest-descent, :vnd, or :exhaustive
+   finishes), disposes all JAMES resources, and returns the final result map.
 
-(defnc max-time-without-improvement-millis [^long time unit-kw]
-  (MaxTimeWithoutImprovement. time (time-units unit-kw)))
+   `problem` is a map with required keys :goal (:minimize or :maximize),
+   :init (0-arity fn or fixed starting solution), and :score (1-arity fn),
+   plus optional :score-delta, :hard-constraints, and :soft-constraints.
 
-(defnc min-delta [^double min-delta]
-  (MinDelta. min-delta))
+   `opts` configures :strategy (default :random-descent), :neighborhood (or
+   :neighborhoods / :shaking / :stages), :stop, :history? (default true),
+   and optional callbacks (:progress?, :on-start, :on-best, :on-step, :on-stop)."
+  [problem opts]
+  (validate-blocking-stop! opts)
+  (let [fixed-init? (not (fn? (:init problem)))
+        problem-bundle (james/build-problem problem)
+        {:keys [^Search search calibrated-temps built-stages]}
+        (james/build-search problem-bundle fixed-init? opts)
+        history? (get opts :history? true)
+        state-atom (atom (initial-state-map calibrated-temps history?))]
+    (james/attach-stop-criteria! search (:stop opts) (:minimizing? problem-bundle))
+    (attach-listeners! search state-atom problem-bundle opts)
+    (when built-stages
+      (attach-stage-callbacks! built-stages problem-bundle))
+    (try
+      (.start search)
+      (finalize-state! state-atom search false)
+      (finally
+        (try (.dispose search) (catch Exception _))))
+    @state-atom))
 
-;; Searches
+(defn optimize-async
+  "Starts a local neighborhood search on a background daemon thread and
+   immediately returns a non-blocking SearchRun handle implementing IDeref,
+   IRef (supports add-watch / remove-watch), and java.io.Closeable.
 
-(defn require-keys [init-map ks]
-  (doseq [k ks]
-    (when (nil? (get init-map k))
-      (throw (ex-info (str k " is required key for map" init-map))))))
+   Deref `@run` at any time for a live snapshot (with :solution, :score,
+   :history, live :runtime-ms, :time-since-improvement-ms, and :steps).
+   Call `(stop! run)` to stop early and dispose resources, or `(await run)`
+   to block until completion. Omitting `:stop` is permitted."
+  [problem opts]
+  (let [fixed-init? (not (fn? (:init problem)))
+        problem-bundle (james/build-problem problem)
+        {:keys [^Search search calibrated-temps built-stages]}
+        (james/build-search problem-bundle fixed-init? opts)
+        history? (get opts :history? true)
+        state-atom (atom (initial-state-map calibrated-temps history?))
+        done-promise (promise)
+        lifecycle-lock (Object.)
+        v-cancelled (volatile! false)
+        v-started (volatile! false)
+        run (SearchRun. search state-atom done-promise lifecycle-lock v-cancelled v-started)]
+    (james/attach-stop-criteria! search (:stop opts) (:minimizing? problem-bundle))
+    (attach-listeners! search state-atom problem-bundle opts)
+    (when built-stages
+      (attach-stage-callbacks! built-stages problem-bundle))
+    (let [worker (Thread.
+                  (fn []
+                    (let [should-run? (locking lifecycle-lock
+                                        (if @v-cancelled
+                                          false
+                                          (do (vreset! v-started true) true)))]
+                      (try
+                        (when should-run?
+                          (.start search))
+                        (catch Throwable t
+                          (swap! state-atom assoc :error t))
+                        (finally
+                          (let [stopped? (boolean @v-cancelled)]
+                            (finalize-state! state-atom search stopped?)
+                            (try (.dispose search) (catch Exception _))
+                            (deliver done-promise @state-atom))))))
+                  (str "mister-rogers-" (or (:name opts) (name (or (:strategy opts) :random-descent)))))]
+      (.setDaemon worker true)
+      (.start worker))
+    run))
 
-(defn prepare-search! [^Search search {:keys [search-listeners stop-criteria]}]
-  (doseq [listener search-listeners]
-    (.addSearchListener search (map->search-listener listener)))
-  (doseq [criterion stop-criteria]
-    (.addStopCriterion search criterion)))
+(defn stop!
+  "Cooperatively stops an async SearchRun, waits for clean resource disposal,
+   and returns the final result map."
+  [^SearchRun run]
+  (let [lock (.-lifecycle-lock run)
+        ^Search s (.-search run)]
+    (locking lock
+      (vreset! (.-v-cancelled run) true)
+      (when @(.-v-started run)
+        (.stop s))))
+  ;; Wait for worker thread's finally block to dispose and deliver final state
+  @(.-done-promise run))
 
-(defnc random-descent-search
-  "Takes a map with required keys
-  :evaluate - (fn [solution data]) -> number or Evaluation
-  :minimizing? - boolean
-  :solution-generator - (fn [data]) -> random initial solution
-  :neighborhood - Neighborhood
-  :stop-criteria - vec of stop criteria
-and optional keys
-  :name - String
-  :evaluate-delta (fn [move cur-solution cur-evaluation data])
-                       -> number or Evaluation
-  :mandatory-constraints - vec of Constraint
-  :penalizing-constraints - vec of Constraint
-  :search-listeners - list of SearchListeners
-  :data - your own dataset, used to evaluate solutions"
+(defn await
+  "Blocks until an async SearchRun finishes (via stop criteria or `stop!`)
+   and returns the final result map. Optionally accepts timeout-ms and timeout-val."
+  ([^SearchRun run]
+   @(.-done-promise run))
+  ([^SearchRun run timeout-ms timeout-val]
+   (deref (.-done-promise run) timeout-ms timeout-val)))
 
-  ([init-map]
-   :do (require-keys init-map [:evaluate :minimizing? :solution-generator
-                               :neighborhood :stop-criteria])
-   :let [default-map {:name "RandomDescentSearch"}
-         init-map (merge default-map init-map)
-         {:keys [name neighborhood search-listeners stop-criteria]} init-map
-         problem (map->problem init-map)
-         search (RandomDescent. name problem (w/wrap-neighborhood neighborhood))]
-   :do (prepare-search! search init-map)
-   search))
+(defn compare-strategies
+  "Benchmarks multiple strategies (and/or neighborhoods) on `problem`.
+   `opts` takes:
+   - `:strategies` — map of `{label strategy-opts}` (required)
+   - `:runs` — number of runs per strategy (default 1)
+   - any shared defaults (e.g. `:neighborhood`, `:stop`, `:history?`) merged into
+     each strategy's opts map (individual entries in `:strategies` override defaults).
 
-;; Things you may want to do to a search
-
-(defrecord SearchState
-    [name id ^long runtime ^long time-without-improvement
-     best-solution best-solution-evaluation best-solution-validation
-     current-solution current-solution-evaluation current-solution-validation
-     ^long steps ^long steps-without-improvement ^double min-delta
-     status ^long num-accepted-moves ^long num-rejected-moves])
-                        
-(defnc search-state [^Search search]
-  :let [local-search? (instance? LocalSearch search),
-        neighborhood-search? (instance? NeighbourhoodSearch search)]
-  (SearchState. (.getName search)
-                (.getID search)
-                (.getRuntime search)
-                (.getTimeWithoutImprovement search)
-                (when-let [^Solution s (.getBestSolution search)]
-                  (.-o s))
-                (when-let [e (.getBestSolutionEvaluation search)]
-                  (w/unwrap-evaluation e))
-                (when-let [v (.getBestSolutionValidation search)]
-                  (w/unwrap-validation v))
-                (when local-search?
-                  (when-let [^Solution s (.getCurrentSolution ^LocalSearch search)]
-                    (.-o s)))
-                (when local-search?
-                  (when-let [e (.getCurrentSolutionEvaluation ^LocalSearch search)]
-                    (w/unwrap-evaluation e)))
-                (when local-search?
-                  (when-let [v (.getCurrentSolutionValidation ^LocalSearch search)]
-                    (w/unwrap-validation v)))
-                (.getSteps search)
-                (.getStepsWithoutImprovement search)
-                (.getMinDelta search)
-                (status-name (.getStatus search))
-                (when neighborhood-search?
-                  (.getNumAcceptedMoves ^NeighbourhoodSearch search))
-                (when neighborhood-search?
-                  (.getNumRejectedMoves ^NeighbourhoodSearch search))))
-
-(defrecord SEV [solution evaluation validation])
-  
-(defn get-best [^Search search]
-  (SEV. (.-o ^Solution (.getBestSolution search))
-        (w/unwrap-evaluation (.getBestSolutionEvaluation search))
-        (w/unwrap-validation (.getBestSolutionValidation search))))
-
-(defn get-best-solution [^Search search]
-  (.-o ^Solution (.getBestSolution search)))
-
-(defn get-best-solution-evaluation [^Search search]
-  (w/unwrap-evaluation (.getBestSolutionEvaluation search)))
-
-(defn get-best-solution-validation [^Search search]
-  (w/unwrap-validation (.getBestSolutionValidation search)))
-
-(defnc get-violated-constraints
-  ([^Search search solution]
-   :let [^GenericProblem problem (.getProblem search)]
-   (map w/unwrap-constraint (.getViolatedConstraints problem solution))))
-
-;; Control functions
-
-(defn start [^Search search]
-  (.start search)
-  (search-state search))
-
-(defn stop [^Search search]
-  (.stop search)
-  (search-state search))
-
-;; Helper macros for faster collection access
-
-(defmacro count [v] `(.count ~(with-meta v {:tag "clojure.lang.Counted"})))
-
-(defmacro nth [v i] `(.nth ~(with-meta v {:tag "clojure.lang.Indexed"}) ~i))
-
-;; helper macros and functions for 2d arrays
-
-(defmacro aget2 [a i j]
-  `(aget ^"[D" (aget ~(with-meta a {:tag "[[D"}) ~i) ~j))
-
-(defmacro aset2 [a i j v]
-  `(aset ^"[D" (aget ~(with-meta a {:tag "[[D"}) ~i) ~j (double ~v)))
-
-(defnc array-2d "Convert 2d vec of Doubles to 2d array of doubles" [v]
-  :let [n (count v)
-        a (make-array Double/TYPE n n)]
-  :do (doseq [i (range n), j (range n)]
-        (aset2 a i j (double (get-in v [i j]))))
-  a)
-
-;; Extractors that take cases on whether you have primitve or interface
-
-(defn value ^double [evaluation]
-  (if (number? evaluation) evaluation (.getValue ^Evaluation evaluation)))
-
-(defn passed? [validation]
-  (cond
-    (boolean? validation) validation
-    (nil? validation) false
-    (number? validation) (zero? validation)
-    :else (.passed ^Validation validation)))
-
-(defn penalty ^double [validation]
-  (cond
-    (number? validation) (zero? validation)
-    :else (.getPenalty ^PenalizingValidation validation)))
+   Returns a map of `{label {:best-score ... :mean-score ... :best-solution ... :runs [...]}}`."
+  [problem {:keys [strategies runs] :or {runs 1} :as opts}]
+  (when-not (and (map? strategies) (seq strategies))
+    (throw (ex-info "compare-strategies requires a non-empty :strategies map" {:opts opts})))
+  (let [shared (dissoc opts :strategies :runs)
+        minimizing? (= (:goal problem) :minimize)
+        better? (if minimizing? < >)]
+    (into {}
+          (map (fn [[label strat-opts]]
+                 (let [merged (merge shared strat-opts)
+                       results (mapv (fn [_] (optimize problem merged)) (range runs))
+                       valid-runs (filter #(some? (:score %)) results)
+                       scores (map :score valid-runs)
+                       best-run (when (seq valid-runs)
+                                  (reduce (fn [a b] (if (better? (:score b) (:score a)) b a))
+                                          valid-runs))
+                       mean-score (when (seq scores)
+                                    (/ (double (reduce + 0.0 scores)) (double (count scores))))]
+                   [label {:best-score (:score best-run)
+                           :mean-score mean-score
+                           :best-solution (:solution best-run)
+                           :runs results}])))
+          strategies)))

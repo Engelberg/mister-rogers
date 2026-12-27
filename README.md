@@ -63,11 +63,11 @@ We can represent a candidate solution as a vector of team assignments — e.g., 
    :score imbalance})
 ```
 
-Now we just pick a neighborhood — here, `(n/single-assign [0 1 2])`, which changes one task's assigned team — and call `mr/optimize`. Since we know a perfectly balanced partition has an imbalance of `0`, we can pass `:target-score 0` alongside `:max-runtime` so the search stops immediately if it hits perfection:
+Now we just pick a neighborhood — here, `(n/single-assign [0 1 2])` (which moves one task to a different team) combined with `n/pair-swap` (which swaps two tasks between teams) — and call `mr/optimize`. Since we know a perfectly balanced partition has an imbalance of `0`, we can pass `:target-score 0` alongside `:max-runtime` so the search stops immediately if it hits perfection:
 
 ```clojure
 => (mr/optimize partition-problem
-                {:neighborhood (n/single-assign [0 1 2])
+                {:neighborhood (n/combine [(n/single-assign [0 1 2]) n/pair-swap])
                  :stop         {:max-runtime  [1 :second]
                                 :target-score 0}})
 {:status :done,
@@ -473,7 +473,7 @@ In local search, `:score` is called on every candidate move — often hundreds o
 
 ### Basic Delta Evaluation
 
-`:score-delta` takes `[move cur-sol cur-eval]` and returns the new score. `:score` is then only called once on the initial solution, and `:score-delta` handles every subsequent neighbor:
+`:score-delta` takes `[move cur-sol cur-eval]` and returns the new score (or `nil` to fall back automatically to full `:score` — handy when combining multiple move types and only optimizing the hottest ones). `:score` is then only called once on the initial solution, and `:score-delta` handles every subsequent neighbor:
 
 ```clojure
 (defn tsp-score-delta [dist]

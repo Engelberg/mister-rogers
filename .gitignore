@@ -1,0 +1,9 @@
+/target/
+/classes/
+/.lein-home/
+/.local-m2/
+/.tmp/
+/.lein-failures
+/.nrepl-port
+*.class
+*.jar

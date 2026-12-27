@@ -1,109 +1,49 @@
 (ns mister-rogers.protocols
-  (:import org.jamesframework.core.problems.objectives.evaluations.Evaluation
-           org.jamesframework.core.problems.objectives.evaluations.SimpleEvaluation
-           org.jamesframework.core.problems.constraints.validations.Validation
-           org.jamesframework.core.problems.constraints.validations.SimpleValidation
-           org.jamesframework.core.problems.constraints.validations.PenalizingValidation
-           org.jamesframework.core.problems.constraints.validations.SimplePenalizingValidation))
-             
-           
+  "Opt-in protocols for custom high-performance moves, evaluations, and neighborhoods.")
 
-(defprotocol Objective
-  (evaluate [this solution data] "Return number or Evaluation")
-  (minimizing? [this]))
+(defprotocol IMove
+  "A move that knows how to apply itself to a solution."
+  (apply-move [move solution] "Returns the new solution obtained by applying move to solution."))
 
-(defprotocol ObjectiveDelta
-  "Optionally implement this protocol if there is a more efficient way to evaluate one solution in terms of another"
-  (evaluate-delta [this move cur-solution cur-evaluation data]))
+(defprotocol IMoveType
+  "Optional move-type tag for dispatching in :score-delta or :tabu."
+  (move-type [move] "Returns a keyword identifying the move type, or nil."))
 
-(defprotocol RandomSolutionGenerator
-  (create [this data]))
-   
-;; (defprotocol Evaluation
-;;   (value [evaluation] "Return number"))
+(defprotocol IUnwrapMove
+  "Internal protocol allowing wrapper moves (such as BoundMove) to expose
+   the user's original move value to :score-delta and :tabu."
+  (unwrap-move [move] "Returns the underlying user move value."))
 
-;; (definterface Evaluation
-;;   (^double value [evaluation]))
+(defprotocol IValued
+  "Extracts the numeric objective score from a number, evaluation map, or custom record."
+  (eval-value [evaluation] "Returns a Number representing the objective score."))
 
-(defprotocol Constraint
-  (validate [constraint solution data] "Return Validation, move arity is optional"))
+(defprotocol INeighborhood
+  "Defines how to generate neighboring moves from a solution."
+  (random-move [neighborhood solution] "Returns a single random move, or nil if none exist.")
+  (all-moves [neighborhood solution] "Returns a seq/collection of all moves from solution.")
+  (num-moves [neighborhood solution] "Returns the exact number of moves from solution, or nil if unknown."))
 
-(defprotocol ConstraintDelta
-  "Optionally implement this protocol if there is a more efficient way to evaluate one constraint in terms of another"
-  (validate-delta [constraint move cur-solution cur-validation data]))
+(extend-protocol IMoveType
+  Object
+  (move-type [this]
+    (:mister-rogers.neighborhood/move-type (meta this)))
+  nil
+  (move-type [_] nil))
 
-;; (definterface Validation
-;;   (^boolean passed? [validation]))
+(extend-protocol IUnwrapMove
+  Object
+  (unwrap-move [this] this)
+  nil
+  (unwrap-move [_] nil))
 
-;; (definterface PenalizingValidation
-;;   (^double penalty [validation] "Returns 0.0 if validation passes, or positive penalty"))
-
-(defprotocol Move
-  (apply-move [move solution] "Return Solution"))
-
-(defprotocol Neighborhood
-  (random-move [neighborhood solution])
-  (all-moves [neighborhood solution]))
-
-(defprotocol StopCriterion
-  (search-should-stop? [this search]))
-
-;; (defprotocol SearchStrategy
-;;   (init [this])
-;;   (start [this])
-;;   (stop [this])
-;;   (search-started [this])
-;;   (search-stopped [this])
-;;   ;; The following two aren't implemented in the "base classes" only in overrides
-;;   (search-step [this])
-;;   (search-disposed [this]))
-
-(defprotocol SearchStrategy
-  (search-step [strategy search]))
-
-(defprotocol EvaluatedMoveCache
-  (cache-move-evaluation [cache move evaluation])
-  (get-cached-move-evaluation [cache move])
-  (cache-move-validation [cache move validation])
-  (get-cached-move-validation [cache move])
-  (clear [cache]))
-
-;; Default implementations
-
-(extend-type Object
-  ObjectiveDelta
-  (evaluate-delta [this move cur-solution cur-evaluation data]
-    (evaluate this (apply-move move cur-solution) data))
-  ConstraintDelta
-  (validate-delta [this move cur-solution cur-validation data]
-    (validate this (apply-move move cur-solution) data)))
-
-;; (extend-protocol Evaluation
-;;   Double (value [this] this)
-;;   Long (value [this] this))
-
-;; (extend-protocol Validation
-;;   Boolean (passed? [this] this)
-;;   nil (passed? [this] false)
-;;   Double (passed? [this] (= this 0.0))
-;;   Long (passed? [this] (= this 0))
-;;   mister_rogers.protocols.PenalizingValidation (passed? [this] (<= (penalty this) 0.0)))
-
-;; (extend-protocol PenalizingValidation
-;;   Double (penalty [this] this)
-;;   Long (penalty [this] this))
-
-(defn value ^double [evaluation]
-  (if (number? evaluation) evaluation (.getValue ^Evaluation evaluation)))
-
-(defn passed? [validation]
-  (cond
-    (boolean? validation) validation
-    (nil? validation) false
-    (number? validation) (zero? validation)
-    :else (.passed ^Validation validation)))
-
-(defn penalty ^double [validation]
-  (cond
-    (number? validation) (zero? validation)
-    :else (.getPenalty ^PenalizingValidation validation)))
+(extend-protocol IValued
+  Number
+  (eval-value [this] this)
+  clojure.lang.IPersistentMap
+  (eval-value [this]
+    (let [v (:value this)]
+      (when-not (number? v)
+        (throw (ex-info "Evaluation map must contain a numeric :value key"
+                        {:evaluation this})))
+      v)))
