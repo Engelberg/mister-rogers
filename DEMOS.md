@@ -19,14 +19,14 @@ Or load any individual namespace at the REPL (`lein repl`) and call its `(demo)`
 ### Problem Statement
 Given $n$ cities and the pairwise distances between them, find the shortest cyclic tour that visits every city exactly once and returns to the starting city.
 
-**Why neighborhood search shines:** While exact SAT/CP/MIP solvers can prove optimality on small instances, subtour-elimination constraints blow up as $n$ grows. Local neighborhood search produces strong, continuously improving tours within milliseconds even on hundreds of cities (`TSP3.txt` has 127 cities; `TSP4.txt` has 532 cities).
+**Why neighborhood search shines:** While exact SAT/CP/MIP solvers can prove optimality on small instances, subtour-elimination constraints blow up as $n$ grows. Local neighborhood search produces strong, continuously improving tours within milliseconds even on hundreds of cities (`TSP3.txt` has 120 cities; `TSP4.txt` has 561 cities).
 
 ### What the Data Looks Like
 The datasets in `examples/data/TSP1.txt` through `TSP4.txt` store `n` followed by the lower triangle of the symmetric distance matrix:
 
 ```
 48
-132 217 164 ...
+593 409 258 ...
 ```
 
 `read-tsp-file` parses this into `{:n 48, :distances <double[][]>}` — a full symmetric primitive `double[][]` matrix for fast $O(1)$ lookups.
@@ -82,17 +82,17 @@ piped  best=5196.00  mean=5274.50
 ## 2. Core Subset Selection (`examples/core_subset.clj`)
 
 ### Problem Statement
-Given a collection of 500 plant accessions (germplasm bank) and a matrix of genetic distances between every pair, select a fixed-size "core subset" of $k = 20$ accessions that **maximizes genetic diversity** — specifically, maximizing the **average distance from each selected accession to its nearest selected neighbor**.
+Given a collection of 275 plant accessions (germplasm bank) and a matrix of genetic distances between every pair, select a fixed-size "core subset" of $k = 20$ accessions that **maximizes genetic diversity** — specifically, maximizing the **average distance from each selected accession to its nearest selected neighbor**.
 
-**Why neighborhood search shines:** The objective is a *nonlinear, floating-point min-over-pairs* statistic across $\binom{500}{20} \approx 10^{35}$ subsets. Expressing "average distance to nearest neighbor in a variable subset" in Boolean SAT or linear integer constraints is completely impractical.
+**Why neighborhood search shines:** The objective is a *nonlinear, floating-point min-over-pairs* statistic across $\binom{275}{20} \approx 1.24 \times 10^{30}$ subsets. Expressing "average distance to nearest neighbor in a variable subset" in Boolean SAT or linear integer constraints is completely impractical.
 
 ### What the Data Looks Like
-`examples/data/coresubset.csv` is a 500 × 500 CSV file with accession names on the header row and floating-point genetic distances (`0.0` to `1.0`) in the body. `read-csv-data` parses it into `{:names [...], :n 500, :ids [0 1 ... 499], :dist <double[][]>}`.
+`examples/data/coresubset.csv` is a 275 × 275 CSV file with accession names on the header row and floating-point genetic distances (`0.0` to `1.0`) in the body. `read-csv-data` parses it into `{:names [...], :n 275, :ids [0 1 ... 274], :dist <double[][]>}`.
 
 ### What the Problem Looks Like
 * **Solution representation**: A Clojure set of $k$ selected integer IDs, e.g. `#{4 19 87 ...}`.
 * **`:init`**: `(fn [] (set (rng/sample subset-size (:ids data))))`.
-* **Stateful `:score` & `:score-delta`**: Recomputing every item's nearest neighbor from scratch takes $O(k^2)$. By returning a **rich evaluation map** `{:value avg, :nearest {id {:closest c :dist d}}, :sum sum}`, `:score-delta` only needs to:
+* **Stateful `:score` & `:score-delta`**: Recomputing every item's nearest neighbor from scratch takes $O(k^2)$. By returning a **rich evaluation map** `{:value avg, :nearest {id {:closest c :dist d}}, :sum sum}`, `:score-delta` runs in $O(k(1 + r))$ time (typically $O(k)$, where $r$ is the number of retained items whose old nearest neighbor was the removed item) by only:
   1. Remove the dropped item's entry.
   2. Recompute the nearest neighbor for the newly added item and for the few retained items whose old nearest neighbor happened to be the dropped item.
   3. Check if any other retained item is closer to the newly added item than to its previous nearest neighbor.
@@ -119,7 +119,7 @@ Given a collection of 500 plant accessions (germplasm bank) and a matrix of gene
               :stop         {:max-runtime 1.5}})
 ```
 
-Observed on `coresubset.csv` (20 of 500 accessions, 1.5 seconds):
+Observed on `coresubset.csv` (20 of 275 accessions, 1.5 seconds):
 ```
 score=0.52630  steps=108  calibrated-temps={:min-temp 2.998E-5, :max-temp 0.0300}
 ```
@@ -251,7 +251,7 @@ Maps and vectors of plain Clojure data: `rooms` (`{:hall-a 120 ...}`), `all-slot
 ```
 
 ### Well-Suited Neighborhoods & Strategies
-* **Neighborhood**: `(n/combine {(n/single-assign all-slots) 0.6, n/pair-swap 0.4})` — `single-assign` moves a talk into one of the 4 empty slots, while `pair-swap` swaps two talks' slots directly (essential because hard constraints block moving a talk onto an occupied slot!).
+* **Neighborhood**: `(n/combine [(n/single-assign all-slots) n/pair-swap])` — `single-assign` moves a talk into one of the 4 empty slots, while `pair-swap` swaps two talks' slots directly (essential because hard constraints block moving a talk onto an occupied slot!). Because Tabu enumerates all combined moves, an unweighted combination is all that's needed.
 * **Strategy**: `:tabu` with directed `{:record :check}` dispatching on `(n/move-type move)` (`:assign` vs. `:pair-swap`), preventing recently moved talks from bouncing right back into their previous slots.
 
 ### The Final Call & Observed Results
@@ -259,8 +259,7 @@ Maps and vectors of plain Clojure data: `rooms` (`{:hall-a 120 ...}`), `all-slot
 ```clojure
 (mr/optimize conference-problem
              {:strategy     :tabu
-              :neighborhood (n/combine {(n/single-assign all-slots) 0.6
-                                        n/pair-swap                 0.4})
+              :neighborhood (n/combine [(n/single-assign all-slots) n/pair-swap])
               :tabu-size    [6 12]
               :tabu         {:record (fn [move prev]
                                        (case (n/move-type move)
@@ -272,8 +271,7 @@ Maps and vectors of plain Clojure data: `rooms` (`{:hall-a 120 ...}`), `all-slot
                                          :assign    [[(:k move) (:val move)]]
                                          :pair-swap [[(:k1 move) (cur (:k2 move))]
                                                      [(:k2 move) (cur (:k1 move))]]))}
-              :stop         {:max-runtime  1
-                             :target-score 0}})
+              :stop         {:max-runtime 1}})
 ```
 
 Observed results (1 second):

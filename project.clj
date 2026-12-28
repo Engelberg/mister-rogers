@@ -4,13 +4,13 @@
   :license {:name "Eclipse Public License"
             :url "http://www.eclipse.org/legal/epl-v10.html"}
   :dependencies [[org.clojure/clojure "1.12.8"]
-                 [org.jamesframework/james-core "1.2"]
-                 [org.slf4j/slf4j-nop "1.7.36"]]
+                 [org.jamesframework/james-core "1.2"]]
   :source-paths ["src/clj"]
   :java-source-paths ["src/java"]
   :javac-options ["--release" "8"]
   :prep-tasks ["javac" "compile"]
   :jvm-opts ^:replace ["-server"]
   :profiles {:dev {:source-paths ["examples"]
-                   :dependencies [[org.clojure/tools.reader "1.5.0"]
+                   :dependencies [[org.slf4j/slf4j-nop "1.7.36"]
+                                  [org.clojure/tools.reader "1.5.0"]
                                   [org.clojure/data.csv "1.1.0"]]}})

@@ -71,7 +71,7 @@ Now we just pick a neighborhood — here, `(n/single-assign [0 1 2])` (which twe
                  :stop         {:max-runtime  [1 :second]
                                 :target-score 0}})
 {:status :done,
- :solution [2 0 1 2 1 0 2 0 1 2 0 1 2 0 1],
+ :solution [0 0 0 1 0 1 1 1 0 2 2 2 2 1 2],
  :score 0,
  :runtime-ms 3,
  :time-since-improvement-ms 0,
@@ -79,9 +79,9 @@ Now we just pick a neighborhood — here, `(n/single-assign [0 1 2])` (which twe
  :accepted-moves 11,
  :rejected-moves 37,
  :history [{:solution [0 1 1 2 0 2 1 0 1 2 1 0 2 1 0],
-            :score 62, :runtime-ms 1, :delta-ms 1, :step 0, :timestamp #inst "..."}
+            :score 26, :runtime-ms 1, :delta-ms 1, :step 0, :timestamp #inst "..."}
            ...
-           {:solution [2 0 1 2 1 0 2 0 1 2 0 1 2 0 1],
+           {:solution [0 0 0 1 0 1 1 1 0 2 2 2 2 1 2],
             :score 0, :runtime-ms 3, :delta-ms 1, :step 48, :timestamp #inst "..."}]}
 ```
 
@@ -226,7 +226,7 @@ Because built-in moves know how to apply themselves, you can combine any neighbo
 (n/combine-uniform [n/swap n/insert])
 ```
 
-`n/combine-uniform` uses each neighborhood's exact move count (an $O(1)$ formula on all built-in neighborhoods, or an optional `:num-moves (fn [sol] ...)` on custom neighborhoods, falling back to `(count (all-moves sol))`) so every individual move across the union is equally likely to be chosen.
+`n/combine-uniform` uses each neighborhood's exact move count (a closed-form $O(1)$ formula on permutation/subset neighborhoods, linear in solution size on `n/single-assign`, or an optional `:num-moves (fn [sol] ...)` on custom neighborhoods, falling back to `(count (all-moves sol))`) so every individual move across the union is equally likely to be chosen (provided each sub-neighborhood samples uniformly from its own moves).
 
 Both `n/combine` and `n/combine-uniform` work with **any** neighborhood — built-in neighborhoods, custom move-based maps (`{:random-move ... :apply-move ...}`), and quick-prototype neighbor maps (`{:random-neighbor ...}`) alike — automatically dispatching each move to the right `:apply-move` function while still passing your original move values to functions that take moves (e.g., `:score-delta` and `:tabu`).
 
@@ -426,7 +426,7 @@ Sometimes a single kind of move isn't enough — small moves are fast for fine-t
 ### Baselines: `:random-search` and `:exhaustive`
 
 * **`:random-search`** — Repeatedly calls `:init` and tracks the best random solution. Useful as a sanity check to verify your neighborhood search is actually outperforming random guessing!
-* **`:exhaustive`** — Ignores neighborhood completely. Instead, evaluates every solution in `:solutions-seq` to find the proven global optimum on tiny test instances (great for verifying your `:score` function).
+* **`:exhaustive`** — Ignores neighborhood completely. Instead, evaluates every solution in `:solutions-seq` to find the global optimum on tiny test instances (great for verifying your `:score` function; note that JAMES compares scores internally as IEEE 754 `double`s, exact for integers up to $2^{53}$).
 
 ### Comparing Strategies Side-by-Side (`mr/compare-strategies`)
 
@@ -492,20 +492,25 @@ In local search, `:score` is called on every candidate move — often hundreds o
 `:score-delta` takes `[move cur-sol cur-eval]` and returns the new score (or `nil` to fall back automatically to full `:score` — handy when combining multiple move types and only optimizing the hottest ones). `:score` is then only called once on the initial solution, and `:score-delta` handles every subsequent neighbor:
 
 ```clojure
+;; Assumes a symmetric distance matrix `dist`.
+;; Returns nil for non-2-opt moves (e.g., n/swap or n/insert in :vnd) so
+;; Mister Rogers falls back automatically to full :score for those moves.
 (defn tsp-score-delta [dist]
   (let [n (count dist)]
-    (fn [{:keys [i j]} tour cur-len]
-      (if (or (== (rem (inc j) n) i) (== (rem (+ 2 j) n) i))
-        cur-len ;; reversing the whole tour leaves its length unchanged
-        (let [before (tour (rem (+ n (dec i)) n))
-              first- (tour i)
-              last-  (tour j)
-              after  (tour (rem (inc j) n))]
-          (+ (- cur-len
-                (get-in dist [before first-])
-                (get-in dist [last- after]))
-             (get-in dist [before last-])
-             (get-in dist [first- after])))))))
+    (fn [move tour cur-len]
+      (when (= :two-opt-circular (n/move-type move))
+        (let [{:keys [i j]} move]
+          (if (or (== (rem (inc j) n) i) (== (rem (+ 2 j) n) i))
+            cur-len ;; reversing the whole tour leaves its length unchanged
+            (let [before (tour (rem (+ n (dec i)) n))
+                  first- (tour i)
+                  last-  (tour j)
+                  after  (tour (rem (inc j) n))]
+              (+ (- cur-len
+                    (get-in dist [before first-])
+                    (get-in dist [last- after]))
+                 (get-in dist [before last-])
+                 (get-in dist [first- after])))))))))
 
 (def tsp-problem
   {:goal        :minimize

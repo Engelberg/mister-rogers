@@ -96,11 +96,12 @@
      :penalty time-preference-penalty}]})
 
 (defn demo
-  "Schedules 20 conference talks with Tabu Search (combining single-assign and pair-swap)."
+  "Schedules 20 conference talks with Tabu Search (combining single-assign and pair-swap).
+   Note: all preferred times lie in :t2-:t5 (16 slots), so at least 4 talks must land in
+   :t1/:t6 (minimum possible penalty >= 40)."
   ([] (demo 1.5))
   ([seconds]
-   (let [nb (n/combine {(n/single-assign all-slots) 0.6
-                        n/pair-swap                 0.4})]
+   (let [nb (n/combine [(n/single-assign all-slots) n/pair-swap])]
      (mr/optimize conference-problem
                   {:strategy     :tabu
                    :neighborhood nb
@@ -115,5 +116,4 @@
                                               :assign    [[(:k move) (:val move)]]
                                               :pair-swap [[(:k1 move) (cur (:k2 move))]
                                                           [(:k2 move) (cur (:k1 move))]]))}
-                   :stop         {:max-runtime  seconds
-                                  :target-score 0}}))))
+                   :stop         {:max-runtime seconds}}))))

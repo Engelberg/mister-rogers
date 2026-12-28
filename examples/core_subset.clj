@@ -2,7 +2,7 @@
   "Core Subset Selection example (genetic / germplasm diversity).
    Why SAT/CP (rolling-stones) can't easily handle this:
    The objective maximizes the nonlinear floating-point average distance from
-   each selected item to its NEAREST selected neighbor across 500+ candidates.
+   each selected item to its NEAREST selected neighbor across 275 candidates.
 
    Showcases:
    - Built-in (n/subset-swap domain)
@@ -69,7 +69,9 @@
            :sum sum})))))
 
 (defn nearest-entry-score-delta
-  "O(k) incremental update of the nearest-neighbor map on a SubsetSwap move."
+  "Incremental update of the nearest-neighbor map on a SubsetSwap move.
+   Runs in O(k * (1 + r)) time where r is the number of retained items whose
+   previous nearest neighbor was `remove` (typically O(k), worst-case O(k^2))."
   [{:keys [dist]}]
   (let [^"[[D" d dist]
     (fn [{:keys [add remove]} subset {:keys [nearest sum]}]

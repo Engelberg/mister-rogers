@@ -2,7 +2,7 @@
   "Built-in neighborhoods, typed move records, and neighborhood combinators."
   (:require [mister-rogers.protocols :as p]
             [mister-rogers.random :as rng])
-  (:import [clojure.lang IObj Util]
+  (:import [clojure.lang IEditableCollection IObj Util]
            [java.util.concurrent ThreadLocalRandom]))
 
 ;; ---------------------------------------------------------------------------
@@ -31,8 +31,13 @@
         vj (nth v j)]
     (assoc v i vj j vi)))
 
+(defn- editable-transient [v]
+  (if (instance? IEditableCollection v)
+    (transient v)
+    (transient (into [] v))))
+
 (defn- vec-reverse-range [v ^long i ^long j]
-  (let [t (transient v)]
+  (let [t (editable-transient v)]
     (loop [lo i
            hi j]
       (if (< lo hi)
@@ -49,7 +54,7 @@
     (let [n (long (count v))
           len (+ (- n i) (inc j))
           steps (quot len 2)
-          t (transient v)]
+          t (editable-transient v)]
       (loop [k 0
              lo i
              hi j]
@@ -67,7 +72,7 @@
   (if (== from to)
     v
     (let [elem (nth v from)
-          t (transient v)]
+          t (editable-transient v)]
       (if (< from to)
         (loop [k from]
           (if (< k to)
@@ -163,9 +168,17 @@
   (equals [this other]
     (cond
       (identical? this other) true
-      (instance? BoundMove other) (Util/equiv move (.-move ^BoundMove other))
-      :else (Util/equiv move other)))
-  (hashCode [_] (Util/hasheq move))
+      (instance? BoundMove other)
+      (let [^BoundMove o other]
+        (and (identical? apply-fn (.-apply-fn o))
+             (= (p/move-type move) (p/move-type (.-move o)))
+             (Util/equiv move (.-move o))))
+      :else false))
+  (hashCode [_]
+    (unchecked-int
+     (+ (* 31 (+ (* 31 (System/identityHashCode apply-fn))
+                 (Util/hasheq (p/move-type move))))
+        (Util/hasheq move))))
   (toString [_] (str move)))
 
 ;; ---------------------------------------------------------------------------
@@ -269,10 +282,16 @@
         idx (.nextInt (ThreadLocalRandom/current) n)]
     (nth (seq s) idx)))
 
-(defn- pick-random-unselected [domain-vec sol]
-  (let [d (count domain-vec)
-        s (count sol)]
-    (if (<= (* 2 s) d)
+(defn- count-unselected ^long [domain-vec sol]
+  (let [d (long (count domain-vec))]
+    (loop [i 0 acc 0]
+      (if (< i d)
+        (recur (inc i) (if (contains? sol (nth domain-vec i)) acc (inc acc)))
+        acc))))
+
+(defn- pick-random-unselected [domain-vec sol ^long u]
+  (let [d (long (count domain-vec))]
+    (if (>= (* 2 u) d)
       ;; Rejection sampling is O(1) expected when at least half of domain is unselected
       (let [rnd (ThreadLocalRandom/current)]
         (loop []
@@ -293,22 +312,23 @@
    and adds one unselected item from `domain`.
    Move: (->SubsetSwap add remove), move-type :subset-swap."
   [domain]
-  (let [domain-vec (distinct-vec domain)
-        d (long (count domain-vec))]
+  (let [domain-vec (distinct-vec domain)]
     (reify p/INeighborhood
       (random-move [_ sol]
-        (let [s (long (count sol))]
-          (when (and (> s 0) (< s d))
-            (SubsetSwap. (pick-random-unselected domain-vec sol)
+        (let [s (long (count sol))
+              u (count-unselected domain-vec sol)]
+          (when (and (> s 0) (> u 0))
+            (SubsetSwap. (pick-random-unselected domain-vec sol u)
                          (pick-random-from-set sol)))))
       (all-moves [_ sol]
-        (let [unselected (remove sol domain-vec)]
+        (let [unselected (remove #(contains? sol %) domain-vec)]
           (for [rem sol
                 add unselected]
             (SubsetSwap. add rem))))
       (num-moves [_ sol]
-        (let [s (long (count sol))]
-          (* s (- d s)))))))
+        (let [s (long (count sol))
+              u (count-unselected domain-vec sol)]
+          (* s u))))))
 
 (defn subset-perturbation
   "Variable-size subset neighborhood allowing additions, removals, and single swaps
@@ -325,7 +345,7 @@
      (reify p/INeighborhood
        (random-move [_ sol]
          (let [s (long (count sol))
-               u (- d s)
+               u (count-unselected domain-vec sol)
                n-add (if (< s hi) u 0)
                n-rem (if (> s lo) s 0)
                n-swap (if (and (> s 0) (> u 0)) (* s u) 0)
@@ -334,13 +354,13 @@
              (let [r (.nextLong (ThreadLocalRandom/current) total)]
                (cond
                  (< r n-add)
-                 (SubsetAdd. (pick-random-unselected domain-vec sol))
+                 (SubsetAdd. (pick-random-unselected domain-vec sol u))
 
                  (< r (+ n-add n-rem))
                  (SubsetRemove. (pick-random-from-set sol))
 
                  :else
-                 (SubsetSwap. (pick-random-unselected domain-vec sol)
+                 (SubsetSwap. (pick-random-unselected domain-vec sol u)
                               (pick-random-from-set sol)))))))
        (all-moves [_ sol]
          (let [s (long (count sol))
@@ -356,7 +376,7 @@
                 (SubsetSwap. add rem))))))
        (num-moves [_ sol]
          (let [s (long (count sol))
-               u (- d s)
+               u (count-unselected domain-vec sol)
                n-add (if (< s hi) u 0)
                n-rem (if (> s lo) s 0)
                n-swap (if (and (> s 0) (> u 0)) (* s u) 0)]
@@ -407,16 +427,45 @@
           (let [n (long (count sol))]
             (when (> n 0)
               (let [rnd (ThreadLocalRandom/current)
-                    k (if (vector? sol)
-                        (.nextInt rnd n)
-                        (nth (vec (keys sol)) (.nextInt rnd n)))
-                    cur-v (get sol k)
-                    new-v (if (contains? vals-set cur-v)
-                            (loop []
-                              (let [cand (nth vals-vec (.nextInt rnd m))]
-                                (if (= cand cur-v) (recur) cand)))
-                            (nth vals-vec (.nextInt rnd m)))]
-                (Assign. k new-v)))))
+                    ks (if (vector? sol) nil (vec (keys sol)))
+                    ;; Fast path when all current values are inside vals-set (all slots have m-1 choices);
+                    ;; if any slot has a value outside vals-set (m choices), sample proportional to choice count.
+                    out-of-dom? (loop [i 0]
+                                  (if (< i n)
+                                    (let [k (if ks (nth ks i) i)]
+                                      (if (contains? vals-set (get sol k))
+                                        (recur (inc i))
+                                        true))
+                                    false))]
+                (if-not out-of-dom?
+                  (let [idx (.nextInt rnd n)
+                        k (if ks (nth ks idx) idx)
+                        cur-v (get sol k)
+                        new-v (loop []
+                                (let [cand (nth vals-vec (.nextInt rnd m))]
+                                  (if (= cand cur-v) (recur) cand)))]
+                    (Assign. k new-v))
+                  (let [total (long (loop [i 0 acc 0]
+                                      (if (< i n)
+                                        (let [k (if ks (nth ks i) i)
+                                              c (if (contains? vals-set (get sol k)) (dec m) m)]
+                                          (recur (inc i) (+ acc c)))
+                                        acc)))
+                        r (.nextLong rnd total)]
+                    (loop [i 0 acc 0]
+                      (let [k (if ks (nth ks i) i)
+                            cur-v (get sol k)
+                            in? (contains? vals-set cur-v)
+                            c (if in? (dec m) m)
+                            acc' (+ acc c)]
+                        (if (< r acc')
+                          (let [new-v (if in?
+                                        (loop []
+                                          (let [cand (nth vals-vec (.nextInt rnd m))]
+                                            (if (= cand cur-v) (recur) cand)))
+                                        (nth vals-vec (.nextInt rnd m)))]
+                            (Assign. k new-v))
+                          (recur (inc i) acc'))))))))))
         (all-moves [_ sol]
           (for [k (sol-keys sol)
                 :let [cur-v (get sol k)]
@@ -567,8 +616,9 @@
             (random-move [_ sol]
               (when-not random-neighbor
                 (throw (ex-info "Neighborhood does not define :random-neighbor" {:neighborhood neigh})))
-              (when-let [nb (random-neighbor sol)]
-                (ReplaceMove. nb)))
+              (let [nb (random-neighbor sol)]
+                (when (some? nb)
+                  (ReplaceMove. nb))))
             (all-moves [_ sol]
               (when-not all-neighbors
                 (throw (ex-info "Neighborhood does not define :all-neighbors" {:neighborhood neigh})))
@@ -579,7 +629,8 @@
                 all-neighbors (long (count (all-neighbors sol)))
                 :else nil)))
           {::has-random-move (boolean random-neighbor)
-           ::has-all-moves (boolean all-neighbors)})
+           ::has-all-moves (boolean all-neighbors)
+           ::has-num-moves (boolean (or num-moves all-neighbors))})
         ;; Move-based custom map
         (with-meta
           (reify p/INeighborhood
@@ -597,7 +648,8 @@
                 all-moves (long (count (all-moves sol)))
                 :else nil)))
           {::has-random-move (boolean random-move)
-           ::has-all-moves (boolean all-moves)})))
+           ::has-all-moves (boolean all-moves)
+           ::has-num-moves (boolean (or num-moves all-moves))})))
 
     :else
     (throw (ex-info "Invalid neighborhood: expected built-in neighborhood or map"
@@ -607,19 +659,34 @@
 ;; Combinators
 ;; ---------------------------------------------------------------------------
 
+(defn has-num-moves?
+  "Returns true if the neighborhood supports counting moves (:num-moves or :all-moves)."
+  [neigh]
+  (cond
+    (nil? neigh) false
+    (satisfies? p/INeighborhood neigh)
+    (boolean (get (meta neigh) ::has-num-moves true))
+    (map? neigh)
+    (boolean (or (:num-moves neigh) (:all-moves neigh) (:all-neighbors neigh)))
+    :else false))
+
 (defn combine
   "Combines multiple neighborhoods into one.
    Accepts either:
    - a sequential collection [n1 n2 ...] (equal probability per sub-neighborhood)
    - a map {n1 w1, n2 w2, ...} (weighted random selection)
+   When a chosen sub-neighborhood has no moves for the current solution, resamples
+   proportionally among the remaining sub-neighborhoods.
    Works with built-in neighborhoods, custom move-based maps, and quick neighbor maps."
   [coll-or-map]
   (let [weighted? (map? coll-or-map)
         pairs (if weighted?
                 (mapv (fn [[n w]]
+                        (when-not (number? w)
+                          (throw (ex-info "Neighborhood weights in combine must be numbers" {:weight w})))
                         (let [dw (double w)]
-                          (when (<= dw 0.0)
-                            (throw (ex-info "Neighborhood weights in combine must be > 0" {:weight w})))
+                          (when (or (Double/isNaN dw) (Double/isInfinite dw) (<= dw 0.0))
+                            (throw (ex-info "Neighborhood weights in combine must be finite and > 0" {:weight w})))
                           [(normalize-neighborhood n) dw]))
                       coll-or-map)
                 (mapv (fn [n] [(normalize-neighborhood n) 1.0]) coll-or-map))
@@ -627,15 +694,19 @@
     (when (zero? k)
       (throw (ex-info "combine requires at least one neighborhood" {})))
     (let [neighs (mapv first pairs)
-          weights (double-array (map second pairs))
+          raw-weights (double-array (map second pairs))
+          max-w (double (reduce (fn [^double m [_ ^double w]] (if (> w m) w m)) 0.0 pairs))
+          ;; Rescale weights by max-w to prevent double overflow
+          weights (double-array (map (fn [[_ ^double w]] (/ w max-w)) pairs))
           total-w (double (areduce weights i ret 0.0 (+ ret (aget weights i))))
           all-rand? (every? has-random-move? neighs)
-          all-enum? (every? has-all-moves? neighs)]
+          all-enum? (every? has-all-moves? neighs)
+          all-cnt? (every? has-num-moves? neighs)]
       (with-meta
         (reify p/INeighborhood
           (random-move [_ sol]
             (let [rnd (ThreadLocalRandom/current)
-                  start-idx (if weighted?
+                  first-idx (if weighted?
                               (let [r (* (.nextDouble rnd) total-w)]
                                 (loop [i 0 acc 0.0]
                                   (let [acc' (+ acc (aget weights i))]
@@ -643,15 +714,47 @@
                                       i
                                       (recur (inc i) acc')))))
                               (.nextInt rnd k))]
-              ;; Try chosen neighborhood first; fall back to others if it yields nil
-              (or (p/random-move (nth neighs start-idx) sol)
-                  (loop [offset 1]
-                    (when (< offset k)
-                      (let [idx (rem (+ start-idx offset) k)
-                            m (p/random-move (nth neighs idx) sol)]
-                        (if (some? m)
-                          m
-                          (recur (inc offset)))))))))
+              (if-let [m (p/random-move (nth neighs first-idx) sol)]
+                m
+                ;; Resample proportionally among remaining sub-neighborhoods.
+                ;; Uses a boolean-array (supports arbitrary k > 64) and rescales
+                ;; remaining weights dynamically so extreme weight ratios (e.g. 1e18:1)
+                ;; never cancel out to 0.0.
+                (let [excluded (boolean-array k)]
+                  (aset excluded first-idx true)
+                  (loop [rem-count (dec k)]
+                    (when (> rem-count 0)
+                      (let [rem-max (double
+                                     (loop [i 0 m 0.0]
+                                       (if (< i k)
+                                         (if (aget excluded i)
+                                           (recur (inc i) m)
+                                           (let [w (aget raw-weights i)]
+                                             (recur (inc i) (if (> w m) w m))))
+                                         m)))
+                            rem-total (double
+                                       (loop [i 0 s 0.0]
+                                         (if (< i k)
+                                           (if (aget excluded i)
+                                             (recur (inc i) s)
+                                             (recur (inc i) (+ s (/ (aget raw-weights i) rem-max))))
+                                           s)))
+                            r (* (.nextDouble rnd) rem-total)
+                            chosen (loop [i 0 acc 0.0 last-valid -1]
+                                     (if (< i k)
+                                       (if (aget excluded i)
+                                         (recur (inc i) acc last-valid)
+                                         (let [acc' (+ acc (/ (aget raw-weights i) rem-max))]
+                                           (if (< r acc')
+                                             i
+                                             (recur (inc i) acc' i))))
+                                       last-valid))]
+                        (when (>= chosen 0)
+                          (if-let [m2 (p/random-move (nth neighs chosen) sol)]
+                            m2
+                            (do
+                              (aset excluded chosen true)
+                              (recur (dec rem-count))))))))))))
           (all-moves [_ sol]
             (mapcat #(p/all-moves % sol) neighs))
           (num-moves [_ sol]
@@ -659,32 +762,40 @@
               (when (every? some? counts)
                 (reduce + 0 counts)))))
         {::has-random-move all-rand?
-         ::has-all-moves all-enum?}))))
+         ::has-all-moves all-enum?
+         ::has-num-moves all-cnt?}))))
 
 (defn combine-uniform
   "Combines multiple neighborhoods so every individual move across the union is
-   chosen with exact uniform probability in O(k) time (using each neighborhood's
-   exact move count via :num-moves, falling back to (count (all-moves sol)))."
+   chosen with exact uniform probability (assuming each sub-neighborhood samples
+   uniformly from its own moves), using each neighborhood's move count (:num-moves
+   or :all-moves). Validates upfront that every sub-neighborhood supports counting."
   [neighs-coll]
   (let [neighs (mapv normalize-neighborhood neighs-coll)
         k (count neighs)]
     (when (zero? k)
       (throw (ex-info "combine-uniform requires at least one neighborhood" {})))
+    (doseq [[idx nb] (map-indexed vector neighs)]
+      (when-not (or (has-num-moves? nb) (has-all-moves? nb))
+        (throw (ex-info "combine-uniform requires each sub-neighborhood to support :num-moves, :all-moves, or :all-neighbors"
+                        {:index idx}))))
     (let [all-rand? (every? has-random-move? neighs)
-          all-enum? (every? has-all-moves? neighs)]
+          all-enum? (every? has-all-moves? neighs)
+          safe-count (fn [nb sol idx]
+                       (or (p/num-moves nb sol)
+                           (when (has-all-moves? nb)
+                             (long (count (p/all-moves nb sol))))
+                           (throw (ex-info "combine-uniform requires each sub-neighborhood to support :num-moves or :all-moves"
+                                           {:index idx}))))]
       (with-meta
         (reify p/INeighborhood
           (random-move [_ sol]
             (let [counts (long-array k)]
               (loop [i 0 total 0]
                 (if (< i k)
-                  (let [c (p/num-moves (nth neighs i) sol)]
-                    (when (nil? c)
-                      (throw (ex-info "combine-uniform requires each sub-neighborhood to support :num-moves or :all-moves"
-                                      {:index i})))
-                    (let [lc (long c)]
-                      (aset counts i lc)
-                      (recur (inc i) (+ total lc))))
+                  (let [lc (long (safe-count (nth neighs i) sol i))]
+                    (aset counts i lc)
+                    (recur (inc i) (+ total lc)))
                   (when (> total 0)
                     (let [r (.nextLong (ThreadLocalRandom/current) total)]
                       (loop [i 0 acc 0]
@@ -695,8 +806,8 @@
           (all-moves [_ sol]
             (mapcat #(p/all-moves % sol) neighs))
           (num-moves [_ sol]
-            (let [counts (mapv #(p/num-moves % sol) neighs)]
-              (when (every? some? counts)
-                (reduce + 0 counts)))))
+            (let [counts (mapv (fn [idx nb] (safe-count nb sol idx)) (range k) neighs)]
+              (reduce + 0 counts))))
         {::has-random-move all-rand?
-         ::has-all-moves all-enum?}))))
+         ::has-all-moves all-enum?
+         ::has-num-moves true}))))

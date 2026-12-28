@@ -40,7 +40,8 @@
    (< (.nextDouble (ThreadLocalRandom/current)) p)))
 
 (defn rand-nth
-  "Returns a random element of a sequential/counted collection using ThreadLocalRandom."
+  "Returns a random element of an indexed/sequential collection (supported by `nth`)
+   using ThreadLocalRandom."
   [coll]
   (let [n (count coll)]
     (when (zero? n)
@@ -63,7 +64,7 @@
     (vec arr)))
 
 (defn sample
-  "Returns a vector of k distinct elements sampled uniformly without replacement from coll."
+  "Returns a vector of k elements sampled from distinct positions of coll without replacement."
   [^long k coll]
   (let [arr (object-array coll)
         n (alength arr)
@@ -86,34 +87,49 @@
 
 (defn weighted
   "Given a map of {choice weight}, selects a choice with probability proportional
-   to its positive numeric weight."
+   to its finite non-negative weight. Zero-weight entries are never selected."
   [weight-map]
   (when (empty? weight-map)
     (throw (ex-info "weight-map must not be empty" {})))
-  (let [total (double (reduce (fn [^double acc [_ w]]
-                                (let [dw (double w)]
-                                  (when (< dw 0.0)
-                                    (throw (ex-info "Weights must be non-negative" {:weight w})))
-                                  (+ acc dw)))
-                              0.0
-                              weight-map))]
-    (when (<= total 0.0)
+  (let [pos-entries
+        (reduce-kv
+         (fn [acc k w]
+           (when-not (number? w)
+             (throw (ex-info "Weights must be numbers" {:key k :weight w})))
+           (let [dw (double w)]
+             (when (or (Double/isNaN dw) (Double/isInfinite dw) (< dw 0.0))
+               (throw (ex-info "Weights must be finite and non-negative" {:key k :weight w})))
+             (if (> dw 0.0)
+               (conj acc [k dw])
+               acc)))
+         []
+         weight-map)]
+    (when (empty? pos-entries)
       (throw (ex-info "Total weight must be > 0" {:weight-map weight-map})))
-    (let [r (* (.nextDouble (ThreadLocalRandom/current)) total)]
-      (loop [entries (seq weight-map)
+    ;; Rescale by max weight to avoid double overflow (e.g. Double/MAX_VALUE)
+    (let [max-w (double (reduce (fn [^double m [_ ^double w]] (if (> w m) w m)) 0.0 pos-entries))
+          total (double (reduce (fn [^double acc [_ ^double w]] (+ acc (/ w max-w))) 0.0 pos-entries))
+          r (* (.nextDouble (ThreadLocalRandom/current)) total)]
+      (loop [entries (seq pos-entries)
              acc 0.0]
-        (let [[k w] (first entries)
-              acc' (+ acc (double w))]
+        (let [[k ^double w] (first entries)
+              acc' (+ acc (/ w max-w))]
           (if (or (< r acc') (nil? (next entries)))
             k
             (recur (next entries) acc')))))))
 
 (defn geometric
-  "Returns a sample from the geometric distribution with success probability p in (0, 1]."
+  "Returns a 1-based sample (>= 1) from the geometric distribution with success
+   probability p in (0, 1]. Uses log1p for numerical stability on very small p;
+   samples exceeding Long/MAX_VALUE are clamped to Long/MAX_VALUE."
   ^long [^double p]
-  (when (or (<= p 0.0) (> p 1.0))
+  (when (or (Double/isNaN p) (<= p 0.0) (> p 1.0))
     (throw (ex-info "Probability p for geometric must be in (0, 1]" {:p p})))
   (if (== p 1.0)
     1
-    (long (Math/ceil (/ (Math/log (- 1.0 (.nextDouble (ThreadLocalRandom/current))))
-                        (Math/log (- 1.0 p)))))))
+    (let [u (.nextDouble (ThreadLocalRandom/current))
+          ;; 1 - u is in (0, 1]; log(1 - u) <= 0; log1p(-p) < 0
+          k (Math/floor (/ (Math/log (- 1.0 u)) (Math/log1p (- p))))]
+      (if (>= k (double (dec Long/MAX_VALUE)))
+        Long/MAX_VALUE
+        (inc (long k))))))

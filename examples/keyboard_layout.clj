@@ -9,7 +9,7 @@
    Showcases:
    - Built-in n/swap neighborhood
    - O(n) QAP :score-delta
-   - Fast directed :tabu {:record ... :check ...} with randomized tenure [8 12]
+   - Fast directed :tabu {:record ... :check ...} with randomized tenure [8 14]
      (Taillard's Robust Tabu Search)"
   (:require [mister-rogers.core :as mr]
             [mister-rogers.neighborhood :as n]
@@ -188,9 +188,14 @@
                               :replicas 8}}
                :stop {:max-runtime seconds}
                :runs 2})]
-     {:qwerty-score  qwerty-score
-      :dvorak-score  dvorak-score
-      :colemak-score colemak-score
-      :tabu-score    (get-in cmp [:tabu-robust :best-score])
-      :pt-score      (get-in cmp [:pt :best-score])
-      :best-layout   (format-layout (get-in cmp [:tabu-robust :best-solution]))})))
+     (let [tabu-score (get-in cmp [:tabu-robust :best-score])
+           pt-score   (get-in cmp [:pt :best-score])
+           best-sol   (if (<= tabu-score pt-score)
+                        (get-in cmp [:tabu-robust :best-solution])
+                        (get-in cmp [:pt :best-solution]))]
+       {:qwerty-score  qwerty-score
+        :dvorak-score  dvorak-score
+        :colemak-score colemak-score
+        :tabu-score    tabu-score
+        :pt-score      pt-score
+        :best-layout   (format-layout best-sol)}))))

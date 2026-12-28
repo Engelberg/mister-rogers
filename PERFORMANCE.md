@@ -18,10 +18,11 @@ Before micro-optimizing, check how many steps (or neighbor evaluations) per seco
           (:score res)))
 ```
 
-*Note on `:steps` across strategies:*
+*Note on `:steps` and counters across strategies:*
 * In `:random-descent`, `:metropolis`, and `:simulated-annealing`, 1 step = 1 neighbor evaluation.
-* In `:steepest-descent`, `:tabu`, and `:vnd`, 1 step = an entire scan of `(all-moves sol)` (so multiply `:steps` by neighborhood size to get neighbor evaluations/sec).
-* In `:parallel-tempering`, 1 step = `replicas * replica-steps` individual moves (by default, `8 * 100 = 800` moves per step).
+* In `:steepest-descent`, `:tabu`, and `:vnd`, 1 step = a neighborhood scan of `(all-moves sol)` (note that `:first-improvement? true` can stop scanning early, and terminal steps may scan zero moves).
+* In `:parallel-tempering`, 1 step = `replicas * replica-steps` individual moves (by default in JAMES 1.2, `8 * 500 = 4,000` moves per step).
+* `:accepted-moves` and `:rejected-moves` are reported on neighborhood searches only (not `:random-search`, `:exhaustive`, or `:piped`).
 
 ---
 
@@ -103,8 +104,8 @@ In `:tabu`, `isTabu` is called on **every candidate move** in `all-moves` on **e
 * **Avoid unnecessary `apply-move` calls**:
   * Omitting `:tabu` (`FullTabuMemory`) and the 2-arity `(fn [move sol] ...)` form both call `apply-move` on every candidate move.
   * For $O(1)$ persistent moves (`n/swap`, `n/single-assign`, `n/subset-swap`), that overhead is modest (~50–100 ns per move).
-  * For $O(n)$ moves (like `n/two-opt-circular` on a 500-city tour), calling `apply-move` on every candidate defeats your $O(1)$ `:score-delta`. Switch to either the **1-arity `(fn [move] ...)`** form or the **directed `{:record ... :check ...}`** map — neither ever calls `apply-move` during checking!
-* **Large neighborhoods in Tabu**: If `(count (all-moves sol))` is in the thousands, try `:first-improvement? true` (`FirstImprovementTabuSearch`), which accepts the first improving admissible neighbor instead of scanning the entire neighborhood on every step.
+  * For $O(n)$ moves (like `n/two-opt-circular` on a 500-city tour), calling `apply-move` on every candidate defeats your $O(1)$ `:score-delta`. Switch to either the **1-arity `(fn [move] ...)`** form or the **directed `{:record ... :check ...}`** map — neither calls `apply-move` during the tabu check (note that full `:score` or non-delta constraints still apply moves if you haven't provided `:score-delta`).
+* **Large neighborhoods in Tabu**: If `(count (all-moves sol))` is in the thousands, try `:first-improvement? true` (`FirstImprovementTabuSearch`), which stops evaluating as soon as it finds an improving admissible neighbor (note that JAMES's `getAllMoves` still materializes the candidate move list up front).
 * **Huge neighborhoods**: Once neighborhood size exceeds ~10,000 moves per step, sampling strategies (`:simulated-annealing`, `:parallel-tempering`, `:vns`) usually outperform exhaustive-scan strategies (`:tabu`, `:steepest-descent`).
 
 ---
@@ -137,7 +138,7 @@ Implementing `equals` and `hashCode` on your `deftype` ensures it still works ac
 2. **Keep `:score` and `:score-delta` strictly thread-safe**: Replicas run concurrently on separate threads. Never mutate a shared Clojure `atom` or Java array inside `:score` or `:score-delta`!
 3. **Tune `:replicas` and `:replica-steps`**:
    * Match `:replicas` to your physical CPU core count (typically `6`–`12`; default `8`).
-   * **Increase `:replica-steps` on fast $O(1)$ delta problems**: By default, JAMES's `ParallelTempering` pauses all replicas to attempt temperature swaps every 100 moves (`:replica-steps 100`). When each move takes only ~200 nanoseconds, synchronizing threads every 100 moves (~20 µs!) means threads spend most of their time coordinating instead of searching. Setting `:replica-steps 1000` or `:replica-steps 5000` can boost throughput by **5×–10×** on fast problems!
+   * **Increase `:replica-steps` on fast $O(1)$ delta problems**: By default, JAMES 1.2's `ParallelTempering` pauses all replicas to attempt temperature swaps every **500** moves (`:replica-steps 500`). When each move takes only ~200 nanoseconds, synchronizing threads every 500 moves (~100 µs) can still add coordination overhead; raising `:replica-steps` to `2000`–`5000` can boost throughput further. *(Tradeoff: a `:target-score` hit or manual `stop!` waits for replicas to finish their current batch before exiting, so don't set `:replica-steps` too high when `:score` is slow or immediate target stopping matters.)*
 
 ```clojure
 (mr/optimize tsp-problem
@@ -169,5 +170,5 @@ Once you have a baseline, you can often squeeze out better solution quality by t
 ## 8. Reducing Memory & Observer Overhead
 
 * **Disable `:history?` for giant solutions**: If each solution is megabytes in size and thousands of tiny improvements occur, pass `:history? false` so old solutions are immediately garbage-collected.
-* **Avoid `:on-step` on fast loops**: `:on-step` runs on every single search step and constructs a snapshot map. Prefer `:on-best` (fires logarithmically often) or polling `@run` on a timer in `optimize-async`.
+* **Avoid `:on-step` on fast loops**: `:on-step` runs on every single search step and constructs a snapshot map. Prefer `:on-best` (which only fires on improvements — though note it can still fire frequently on long monotonic descents) or polling `@run` periodically in `optimize-async`.
 * **Start from a greedy heuristic**: If random initial solutions are far from good regions, pass a fast randomized-greedy construction function as `:init` (or a single pre-computed solution value) so the search spends its entire time budget refining strong candidates.

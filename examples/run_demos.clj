@@ -12,7 +12,7 @@
     (println (format "  %-6s best=%.2f  mean=%.2f"
                      (name k) (double (:best-score v)) (double (:mean-score v)))))
 
-  (println "\n=== 2. Core Subset Nearest-Neighbor (20 of 500 accessions, 1.5s) ===")
+  (println "\n=== 2. Core Subset Nearest-Neighbor (20 of 275 accessions, 1.5s) ===")
   (let [r (cs/demo 20 1.5)]
     (println (format "  score=%.5f  steps=%d  calibrated-temps=%s"
                      (double (:score r)) (:steps r) (pr-str (:calibrated-temps r)))))

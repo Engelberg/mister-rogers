@@ -7,8 +7,8 @@ import org.jamesframework.core.search.neigh.Neighbourhood;
 
 /**
  * Geometric-cooling Simulated Annealing built on top of JAMES's MetropolisSearch.
- * Supports step-budget cooling, runtime-budget cooling, or per-step multiplicative
- * cooling (when neither step nor runtime budget is known in advance).
+ * Supports explicit per-step multiplicative cooling (takes precedence when > 0),
+ * step-budget cooling (reaching minTemp on the final step), or runtime-budget cooling.
  */
 public class SimulatedAnnealing<SolutionType extends Solution>
         extends MetropolisSearch<SolutionType> {
@@ -30,11 +30,15 @@ public class SimulatedAnnealing<SolutionType extends Solution>
                               long maxRuntimeMillis,
                               double coolingRate) {
         super(name, problem, neighbourhood, maxTemp);
-        if (minTemp <= 0.0 || maxTemp <= 0.0) {
-            throw new IllegalArgumentException("Temperatures must be strictly positive.");
+        if (!Double.isFinite(minTemp) || !Double.isFinite(maxTemp)
+                || minTemp <= 0.0 || maxTemp <= 0.0) {
+            throw new IllegalArgumentException("Temperatures must be finite and strictly positive.");
         }
         if (minTemp > maxTemp) {
             throw new IllegalArgumentException("minTemp must be <= maxTemp.");
+        }
+        if (Double.isNaN(coolingRate) || (coolingRate != 0.0 && (coolingRate <= 0.0 || coolingRate >= 1.0))) {
+            throw new IllegalArgumentException("coolingRate must be 0 (unused) or in (0, 1).");
         }
         this.minTemp = minTemp;
         this.maxTemp = maxTemp;
@@ -55,10 +59,12 @@ public class SimulatedAnnealing<SolutionType extends Solution>
     @Override
     protected void searchStep() {
         double nextTemp;
-        if (coolingRate > 0.0 && coolingRate < 1.0) {
+        if (coolingRate > 0.0) {
             nextTemp = Math.max(minTemp, currentTemp * coolingRate);
         } else if (maxSteps > 0) {
-            double progress = Math.min(1.0, (double) getSteps() / (double) maxSteps);
+            double progress = (maxSteps == 1)
+                    ? 0.0
+                    : Math.min(1.0, (double) getSteps() / (double) (maxSteps - 1));
             nextTemp = maxTemp * Math.pow(ratio, progress);
         } else if (maxRuntimeMillis > 0) {
             long rt = Math.max(0L, getRuntime());

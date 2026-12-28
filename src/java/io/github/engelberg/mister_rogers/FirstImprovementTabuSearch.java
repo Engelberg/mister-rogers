@@ -11,11 +11,9 @@ import org.jamesframework.core.search.neigh.Move;
 import org.jamesframework.core.search.neigh.Neighbourhood;
 
 /**
- * First-improvement variant of JAMES's TabuSearch.
- * Scans the neighbourhood and immediately accepts the first valid admissible
- * move (non-tabu, or satisfying the aspiration criterion) that improves the
- * current solution; if no improving move exists, falls back to the best
- * admissible move in the neighbourhood so the search can still escape local optima.
+ * First-improvement variant of TabuSearch.
+ * Validates before evaluating, handles absent best evaluation cleanly, and compares
+ * evaluations directly (avoiding subtraction overflow or precision loss).
  */
 public class FirstImprovementTabuSearch<SolutionType extends Solution>
         extends TabuSearch<SolutionType> {
@@ -27,19 +25,19 @@ public class FirstImprovementTabuSearch<SolutionType extends Solution>
         super(name, problem, neighbourhood, tabuMemory);
     }
 
-    private boolean isAdmissible(Move<? super SolutionType> move,
-                                 Evaluation eval,
-                                 Validation val) {
-        if (!val.passed()) {
-            return false;
-        }
+    private boolean isBetter(Evaluation a, Evaluation b) {
+        return getProblem().isMinimizing()
+                ? a.getValue() < b.getValue()
+                : a.getValue() > b.getValue();
+    }
+
+    private boolean isAdmissible(Move<? super SolutionType> move, Evaluation eval) {
         TabuMemory<SolutionType> mem = getTabuMemory();
         if (mem == null || !mem.isTabu(move, getCurrentSolution())) {
             return true;
         }
-        // Aspiration criterion: accept a tabu move if it beats the global best
         Evaluation bestEval = getBestSolutionEvaluation();
-        return bestEval == null || computeDelta(eval, bestEval) > 0.0;
+        return bestEval == null || isBetter(eval, bestEval);
     }
 
     @Override
@@ -56,25 +54,24 @@ public class FirstImprovementTabuSearch<SolutionType extends Solution>
         boolean curValid = curVal != null && curVal.passed();
 
         Move<? super SolutionType> bestFallback = null;
-        double bestFallbackDelta = Double.NEGATIVE_INFINITY;
+        Evaluation bestFallbackEval = null;
 
         for (Move<? super SolutionType> move : moves) {
             Validation val = validate(move);
-            if (!val.passed()) {
+            if (val == null || !val.passed()) {
                 continue;
             }
             Evaluation eval = evaluate(move);
-            if (!isAdmissible(move, eval, val)) {
+            if (!isAdmissible(move, eval)) {
                 continue;
             }
-            double delta = curValid ? computeDelta(eval, curEval) : Double.POSITIVE_INFINITY;
-            if (delta > 0.0) {
+            if (!curValid || isBetter(eval, curEval)) {
                 accept(move);
                 return;
             }
-            if (delta > bestFallbackDelta) {
-                bestFallbackDelta = delta;
+            if (bestFallback == null || isBetter(eval, bestFallbackEval)) {
                 bestFallback = move;
+                bestFallbackEval = eval;
             }
         }
 
