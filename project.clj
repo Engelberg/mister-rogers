@@ -1,4 +1,4 @@
-(defproject mister-rogers "1.0.0"
+(defproject com.github.engelberg/mister-rogers "1.0.0"
   :description "Declarative local neighborhood search for Clojure, built on JAMES"
   :url "https://github.com/Engelberg/mister-rogers"
   :license {:name "Eclipse Public License"
