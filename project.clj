@@ -1,4 +1,4 @@
-(defproject com.github.engelberg/mister-rogers "1.0.0"
+(defproject com.github.engelberg/mister-rogers "1.0.1-SNAPSHOT"
   :description "Declarative local neighborhood search for Clojure, built on JAMES"
   :url "https://github.com/Engelberg/mister-rogers"
   :license {:name "Eclipse Public License"
@@ -13,4 +13,5 @@
   :profiles {:dev {:source-paths ["examples"]
                    :dependencies [[org.slf4j/slf4j-nop "1.7.36"]
                                   [org.clojure/tools.reader "1.5.0"]
-                                  [org.clojure/data.csv "1.1.0"]]}})
+                                  [org.clojure/data.csv "1.1.0"]
+                                  [rolling-stones "2.1.0"]]}})
