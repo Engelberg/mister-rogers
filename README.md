@@ -29,7 +29,7 @@ Mister Rogers requires Clojure 1.12 or later.
 Add the following dependency to your `project.clj`:
 
 ```clojure
-[mister-rogers "1.0.0"]
+[io.github.engelberg/mister-rogers "1.0.0"]
 ```
 
 Require the core namespace, along with the built-in neighborhoods and thread-safe random helpers:
