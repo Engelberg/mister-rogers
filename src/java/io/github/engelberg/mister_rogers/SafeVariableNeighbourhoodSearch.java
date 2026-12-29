@@ -1,6 +1,7 @@
 package io.github.engelberg.mister_rogers;
 
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 import org.jamesframework.core.factory.LocalSearchFactory;
 import org.jamesframework.core.problems.Problem;
 import org.jamesframework.core.problems.constraints.validations.Validation;
@@ -79,6 +80,7 @@ public class SafeVariableNeighbourhoodSearch<SolutionType extends Solution>
             localSearch.setCurrentSolution(shaken);
         }
         localSearch.addStopCriterion(search -> getStatus() == SearchStatus.TERMINATING);
+        localSearch.setStopCriterionCheckPeriod(15, TimeUnit.MILLISECONDS);
         try {
             localSearch.start();
         } finally {

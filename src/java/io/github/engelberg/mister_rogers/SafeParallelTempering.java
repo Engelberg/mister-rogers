@@ -20,21 +20,14 @@ import org.jamesframework.core.search.neigh.Neighbourhood;
 public class SafeParallelTempering<SolutionType extends Solution>
         extends ParallelTempering<SolutionType> {
 
-    public SafeParallelTempering(Problem<SolutionType> problem,
-                                 Neighbourhood<? super SolutionType> neighbourhood,
-                                 int numReplicas,
-                                 double minTemperature,
-                                 double maxTemperature) {
-        this(problem, neighbourhood, numReplicas, minTemperature, maxTemperature, null);
-    }
-
-    public SafeParallelTempering(Problem<SolutionType> problem,
+    public SafeParallelTempering(String name,
+                                 Problem<SolutionType> problem,
                                  Neighbourhood<? super SolutionType> neighbourhood,
                                  int numReplicas,
                                  double minTemperature,
                                  double maxTemperature,
                                  Consumer<Runnable> replicaWrapper) {
-        super(problem, neighbourhood, numReplicas, minTemperature, maxTemperature,
+        super(name, problem, neighbourhood, numReplicas, minTemperature, maxTemperature,
               (p, n, t) -> replicaWrapper == null
                   ? new MetropolisSearch<>(p, n, t)
                   : new MetropolisSearch<SolutionType>(p, n, t) {
@@ -43,6 +36,14 @@ public class SafeParallelTempering<SolutionType extends Solution>
                           replicaWrapper.accept(super::start);
                       }
                   });
+    }
+
+    public SafeParallelTempering(Problem<SolutionType> problem,
+                                 Neighbourhood<? super SolutionType> neighbourhood,
+                                 int numReplicas,
+                                 double minTemperature,
+                                 double maxTemperature) {
+        this("ParallelTempering", problem, neighbourhood, numReplicas, minTemperature, maxTemperature, null);
     }
 
     @Override

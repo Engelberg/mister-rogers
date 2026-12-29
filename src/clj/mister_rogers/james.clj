@@ -297,50 +297,52 @@
                   (throw t))))))))))
 
 (defn- build-hard-constraint [{:keys [check check-delta]} error-ctx]
-  (if check-delta
-    (reify Constraint
-      (validate [_ solution _data]
-        (if (and error-ctx (failed? error-ctx))
-          SimpleValidation/FAILED
-          (try
-            (if (check (.-o ^Solution solution))
-              SimpleValidation/PASSED
-              SimpleValidation/FAILED)
-            (catch Throwable t
-              (if error-ctx
-                (do (record-error! error-ctx t) SimpleValidation/FAILED)
-                (throw t))))))
-      (validate [_ move cur-sol cur-val _data]
-        (if (and error-ctx (failed? error-ctx))
-          SimpleValidation/FAILED
-          (try
-            (let [user-move (p/unwrap-move (.-move ^WrapMove move))]
-              (if (check-delta user-move (.-o ^Solution cur-sol) (.passed ^Validation cur-val))
+  (let [v-error (when error-ctx (:v-error error-ctx))]
+    (if check-delta
+      (reify Constraint
+        (validate [_ solution _data]
+          (if (and v-error @v-error)
+            SimpleValidation/FAILED
+            (try
+              (if (check (.-o ^Solution solution))
                 SimpleValidation/PASSED
-                SimpleValidation/FAILED))
-            (catch Throwable t
-              (if error-ctx
-                (do (record-error! error-ctx t) SimpleValidation/FAILED)
-                (throw t)))))))
-    (reify Constraint
-      (validate [_ solution _data]
-        (if (and error-ctx (failed? error-ctx))
-          SimpleValidation/FAILED
-          (try
-            (if (check (.-o ^Solution solution))
-              SimpleValidation/PASSED
-              SimpleValidation/FAILED)
-            (catch Throwable t
-              (if error-ctx
-                (do (record-error! error-ctx t) SimpleValidation/FAILED)
-                (throw t)))))))))
+                SimpleValidation/FAILED)
+              (catch Throwable t
+                (if error-ctx
+                  (do (record-error! error-ctx t) SimpleValidation/FAILED)
+                  (throw t))))))
+        (validate [_ move cur-sol cur-val _data]
+          (if (and v-error @v-error)
+            SimpleValidation/FAILED
+            (try
+              (let [user-move (p/unwrap-move (.-move ^WrapMove move))]
+                (if (check-delta user-move (.-o ^Solution cur-sol) (.passed ^Validation cur-val))
+                  SimpleValidation/PASSED
+                  SimpleValidation/FAILED))
+              (catch Throwable t
+                (if error-ctx
+                  (do (record-error! error-ctx t) SimpleValidation/FAILED)
+                  (throw t)))))))
+      (reify Constraint
+        (validate [_ solution _data]
+          (if (and v-error @v-error)
+            SimpleValidation/FAILED
+            (try
+              (if (check (.-o ^Solution solution))
+                SimpleValidation/PASSED
+                SimpleValidation/FAILED)
+              (catch Throwable t
+                (if error-ctx
+                  (do (record-error! error-ctx t) SimpleValidation/FAILED)
+                  (throw t))))))))))
 
 (defn- build-soft-constraint [{:keys [penalty penalty-delta]} error-ctx]
-  (let [safe-pv (WrapPenalizingValidation. 0 0.0)]
+  (let [safe-pv (WrapPenalizingValidation. 0 0.0)
+        v-error (when error-ctx (:v-error error-ctx))]
     (if penalty-delta
       (reify PenalizingConstraint
         (validate [_ solution _data]
-          (if (and error-ctx (failed? error-ctx))
+          (if (and v-error @v-error)
             safe-pv
             (try
               (wrap-penalizing-validation (penalty (.-o ^Solution solution)))
@@ -349,7 +351,7 @@
                   (do (record-error! error-ctx t) safe-pv)
                   (throw t))))))
         (validate [_ move cur-sol cur-val _data]
-          (if (and error-ctx (failed? error-ctx))
+          (if (and v-error @v-error)
             safe-pv
             (try
               (let [user-move (p/unwrap-move (.-move ^WrapMove move))
@@ -364,7 +366,7 @@
                   (throw t)))))))
       (reify PenalizingConstraint
         (validate [_ solution _data]
-          (if (and error-ctx (failed? error-ctx))
+          (if (and v-error @v-error)
             safe-pv
             (try
               (wrap-penalizing-validation (penalty (.-o ^Solution solution)))
@@ -1170,7 +1172,7 @@
                        (when frame
                          (Var/resetThreadBindingFrame prev-frame))
                        (.set in-search-thread? prev-flag))))))
-             pt (SafeParallelTempering. problem j-neigh replicas min-temp max-temp replica-wrapper)]
+             pt (SafeParallelTempering. sname problem j-neigh replicas min-temp max-temp replica-wrapper)]
          (when-let [rs (:replica-steps opts)]
            (.setReplicaSteps pt (long rs)))
          (cond-> {:search pt}

@@ -285,12 +285,20 @@
         idx (.nextInt (ThreadLocalRandom/current) n)]
     (nth (seq s) idx)))
 
-(defn- count-unselected ^long [domain-vec sol]
-  (let [d (long (count domain-vec))]
-    (loop [i 0 acc 0]
-      (if (< i d)
-        (recur (inc i) (if (contains? sol (nth domain-vec i)) acc (inc acc)))
-        acc))))
+(defn- count-unselected ^long [domain-vec domain-set sol]
+  (let [d (long (count domain-vec))
+        s (long (count sol))]
+    (if (< s d)
+      ;; Fast path: iterate the smaller set `sol` (e.g. 20 vs 275) instead of the whole domain
+      (let [in-dom (long (reduce (fn [^long acc x]
+                                   (if (contains? domain-set x) (inc acc) acc))
+                                 0
+                                 sol))]
+        (- d in-dom))
+      (loop [i 0 acc 0]
+        (if (< i d)
+          (recur (inc i) (if (contains? sol (nth domain-vec i)) acc (inc acc)))
+          acc)))))
 
 (defn- pick-random-unselected [domain-vec sol ^long u]
   (let [d (long (count domain-vec))]
@@ -315,11 +323,12 @@
    and adds one unselected item from `domain`.
    Move: (->SubsetSwap add remove), move-type :subset-swap."
   [domain]
-  (let [domain-vec (distinct-vec domain)]
+  (let [domain-vec (distinct-vec domain)
+        domain-set (set domain-vec)]
     (reify p/INeighborhood
       (random-move [_ sol]
         (let [s (long (count sol))
-              u (count-unselected domain-vec sol)]
+              u (count-unselected domain-vec domain-set sol)]
           (when (and (> s 0) (> u 0))
             (SubsetSwap. (pick-random-unselected domain-vec sol u)
                          (pick-random-from-set sol)))))
@@ -330,7 +339,7 @@
             (SubsetSwap. add rem))))
       (num-moves [_ sol]
         (let [s (long (count sol))
-              u (count-unselected domain-vec sol)]
+              u (count-unselected domain-vec domain-set sol)]
           (* s u))))))
 
 (defn subset-perturbation
@@ -344,6 +353,7 @@
    (when (and (some? max-size) (not (integer? max-size)))
      (throw (ex-info ":max-size must be an integer" {:max-size max-size})))
    (let [domain-vec (distinct-vec domain)
+         domain-set (set domain-vec)
          d (long (count domain-vec))
          lo (long (or min-size 0))
          hi (long (or max-size d))]
@@ -352,7 +362,7 @@
      (reify p/INeighborhood
        (random-move [_ sol]
          (let [s (long (count sol))
-               u (count-unselected domain-vec sol)
+               u (count-unselected domain-vec domain-set sol)
                n-add (if (< s hi) u 0)
                n-rem (if (> s lo) s 0)
                n-swap (if (and (> s 0) (> u 0)) (* s u) 0)
@@ -383,7 +393,7 @@
                 (SubsetSwap. add rem))))))
        (num-moves [_ sol]
          (let [s (long (count sol))
-               u (count-unselected domain-vec sol)
+               u (count-unselected domain-vec domain-set sol)
                n-add (if (< s hi) u 0)
                n-rem (if (> s lo) s 0)
                n-swap (if (and (> s 0) (> u 0)) (* s u) 0)]
@@ -397,19 +407,6 @@
   (if (vector? sol)
     (range (count sol))
     (keys sol)))
-
-(defn- pick-other-val [vals-vec cur-val]
-  (let [m (long (count vals-vec))]
-    (cond
-      (== m 0) nil
-      (== m 1) (let [v (nth vals-vec 0)] (when (not= v cur-val) v))
-      :else
-      (let [rnd (ThreadLocalRandom/current)]
-        ;; Check if cur-val is present; pick uniformly among alternatives
-        (let [others (filterv #(not= % cur-val) vals-vec)
-              oc (count others)]
-          (when (> oc 0)
-            (nth others (.nextInt rnd oc))))))))
 
 (defn single-assign
   "Changes one key (in a map solution) or index (in a vector solution) to a
@@ -433,46 +430,17 @@
         (random-move [_ sol]
           (let [n (long (count sol))]
             (when (> n 0)
+              ;; Exact uniform rejection sampling in O(1) expected time (<= 2 tries since m >= 2),
+              ;; even when some keys currently hold values outside vals-set.
               (let [rnd (ThreadLocalRandom/current)
-                    ks (if (vector? sol) nil (vec (keys sol)))
-                    ;; Fast path when all current values are inside vals-set (all slots have m-1 choices);
-                    ;; if any slot has a value outside vals-set (m choices), sample proportional to choice count.
-                    out-of-dom? (loop [i 0]
-                                  (if (< i n)
-                                    (let [k (if ks (nth ks i) i)]
-                                      (if (contains? vals-set (get sol k))
-                                        (recur (inc i))
-                                        true))
-                                    false))]
-                (if-not out-of-dom?
+                    ks (when-not (vector? sol) (vec (keys sol)))]
+                (loop []
                   (let [idx (.nextInt rnd n)
                         k (if ks (nth ks idx) idx)
-                        cur-v (get sol k)
-                        new-v (loop []
-                                (let [cand (nth vals-vec (.nextInt rnd m))]
-                                  (if (= cand cur-v) (recur) cand)))]
-                    (Assign. k new-v))
-                  (let [total (long (loop [i 0 acc 0]
-                                      (if (< i n)
-                                        (let [k (if ks (nth ks i) i)
-                                              c (if (contains? vals-set (get sol k)) (dec m) m)]
-                                          (recur (inc i) (+ acc c)))
-                                        acc)))
-                        r (.nextLong rnd total)]
-                    (loop [i 0 acc 0]
-                      (let [k (if ks (nth ks i) i)
-                            cur-v (get sol k)
-                            in? (contains? vals-set cur-v)
-                            c (if in? (dec m) m)
-                            acc' (+ acc c)]
-                        (if (< r acc')
-                          (let [new-v (if in?
-                                        (loop []
-                                          (let [cand (nth vals-vec (.nextInt rnd m))]
-                                            (if (= cand cur-v) (recur) cand)))
-                                        (nth vals-vec (.nextInt rnd m)))]
-                            (Assign. k new-v))
-                          (recur (inc i) acc'))))))))))
+                        cand (nth vals-vec (.nextInt rnd m))]
+                    (if (= cand (get sol k))
+                      (recur)
+                      (Assign. k cand))))))))
         (all-moves [_ sol]
           (for [k (sol-keys sol)
                 :let [cur-v (get sol k)]
@@ -709,8 +677,7 @@
           weights (double-array (map (fn [[_ ^double w]] (/ w max-w)) pairs))
           total-w (double (areduce weights i ret 0.0 (+ ret (aget weights i))))
           all-rand? (every? has-random-move? neighs)
-          all-enum? (every? has-all-moves? neighs)
-          all-cnt? (every? has-num-moves? neighs)]
+          all-enum? (every? has-all-moves? neighs)]
       (with-meta
         (reify p/INeighborhood
           (random-move [_ sol]
