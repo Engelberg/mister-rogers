@@ -69,6 +69,10 @@ public class SafeVariableNeighbourhoodSearch<SolutionType extends Solution>
         }
 
         LocalSearch<SolutionType> localSearch = getLocalSearchFactory().create(getProblem());
+        if (localSearch == null) {
+            stop();
+            return;
+        }
         if (shakenVal != null && shakenVal.passed()) {
             localSearch.setCurrentSolution(shaken, shakenEval, shakenVal);
         } else {

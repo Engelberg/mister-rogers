@@ -2,28 +2,26 @@
   "Declarative local neighborhood search for Clojure, built on JAMES."
   (:refer-clojure :exclude [await])
   (:require [mister-rogers.james :as james])
-  (:import [clojure.lang IDeref IRef]
+  (:import [clojure.lang IDeref IRef Var]
            [io.github.engelberg.mister_rogers Solution]
            [java.io Closeable]
+           [java.math BigDecimal]
            [java.util Date]
            [org.jamesframework.core.search Search]
            [org.jamesframework.core.search.listeners SearchListener]
            [org.jamesframework.core.search.status SearchStatus]))
 
 ;; ---------------------------------------------------------------------------
-;; Callback-thread marker (prevents stop! deadlock from replica threads / watches)
+;; Callback-thread marker (uses shared james/in-search-thread? ThreadLocal)
 ;; ---------------------------------------------------------------------------
 
-(def ^:private ^ThreadLocal in-callback?
-  (ThreadLocal/withInitial (reify java.util.function.Supplier (get [_] Boolean/FALSE))))
-
 (defn- with-callback-flag [f]
-  (let [prev (.get in-callback?)]
-    (.set in-callback? Boolean/TRUE)
+  (let [prev (.get james/in-search-thread?)]
+    (.set james/in-search-thread? Boolean/TRUE)
     (try
       (f)
       (finally
-        (.set in-callback? prev)))))
+        (.set james/in-search-thread? prev)))))
 
 ;; ---------------------------------------------------------------------------
 ;; State assembly & listener wiring
@@ -93,6 +91,22 @@
            :else
            (do
              (vreset! v-started-fired true)
+             ;; For stages seeded before searchStarted, hydrate state-atom from the
+             ;; incoming feasible best so :on-step/:on-stop report it even without improvement.
+             (when stage?
+               (when-let [^Solution inc-sol (.getBestSolution s)]
+                 (when-let [inc-ev (.getBestSolutionEvaluation s)]
+                   (let [inc-val (.getBestSolutionValidation s)]
+                     (when (or (nil? inc-val) (.passed inc-val))
+                       (let [{:keys [score evaluation penalties]}
+                             (james/extract-score-and-penalties inc-ev minimizing? soft-entries)]
+                         (swap! state-atom
+                                (fn [st]
+                                  (cond-> (assoc st
+                                                 :solution (.-o inc-sol)
+                                                 :score score
+                                                 :evaluation evaluation)
+                                    (some? penalties) (assoc :penalties penalties))))))))))
              (safe-invoke-callback! error-ctx on-start
                                     (merge @state-atom (james/live-stats s))))))
        (newBestSolution [_ s sol eval _val]
@@ -132,9 +146,13 @@
                     (some? penalties) (assoc :penalties penalties)
                     history? (update :history conj entry))))
                (when (and progress? (not (and error-ctx @(:v-error error-ctx))))
-                 (println (format "[t=%6.2fs | step=%d] new best score: %s"
-                                  (/ (double now-ms) 1000.0) step (pr-str score)))
-                 (flush))
+                 (safe-invoke-callback!
+                  error-ctx
+                  (fn [_]
+                    (println (format "[t=%6.2fs | step=%d] new best score: %s"
+                                     (/ (double now-ms) 1000.0) step (pr-str score)))
+                    (flush))
+                  nil))
                (when-not (and error-ctx @(:v-error error-ctx))
                  (safe-invoke-callback! error-ctx on-best entry))))))
        (stepCompleted [_ s _num-steps]
@@ -277,9 +295,7 @@
   [problem opts]
   (james/validate-problem! problem)
   (james/validate-opts! opts true)
-  (let [problem (james/bind-problem problem)
-        opts (james/bind-opts opts)
-        fixed-init? (not (fn? (:init problem)))
+  (let [fixed-init? (not (fn? (:init problem)))
         error-ctx (james/make-error-ctx)
         problem-bundle (james/build-problem problem error-ctx)
         attach-stages (make-stage-attacher problem-bundle error-ctx nil)
@@ -287,7 +303,9 @@
         (james/build-search problem-bundle fixed-init? opts error-ctx nil attach-stages)
         _ (vreset! (:v-search error-ctx) search)
         history? (get opts :history? true)
-        state-atom (atom (initial-state-map calibrated-temps history?))]
+        state-atom (atom (initial-state-map calibrated-temps history?))
+        prev-flag (.get james/in-search-thread?)]
+    (.set james/in-search-thread? Boolean/TRUE)
     (try
       ;; If calibration or construction recorded an error, fail immediately without starting!
       (when-let [^Throwable cal-err @(:v-error error-ctx)]
@@ -298,6 +316,7 @@
         (attach-stages search built-stages))
       (.start search)
       (finally
+        (.set james/in-search-thread? prev-flag)
         (try (.dispose search) (catch Throwable _))))
     (when-let [^Throwable err @(:v-error error-ctx)]
       (throw err))
@@ -317,9 +336,7 @@
   [problem opts]
   (james/validate-problem! problem)
   (james/validate-opts! opts false)
-  (let [problem (james/bind-problem problem)
-        opts (james/bind-opts opts)
-        fixed-init? (not (fn? (:init problem)))
+  (let [fixed-init? (not (fn? (:init problem)))
         history? (get opts :history? true)
         error-ctx (james/make-error-ctx)
         v-search (:v-search error-ctx)
@@ -331,41 +348,52 @@
         v-worker-thread (volatile! nil)
         run (SearchRun. v-search state-atom done-promise lifecycle-lock
                         v-cancelled v-started v-worker-thread)]
-    (let [worker
+    (let [caller-frame (:binding-frame error-ctx)
+          worker
           (Thread.
            (fn []
-             (vreset! v-worker-thread (Thread/currentThread))
-             (try
-               (when-not @v-cancelled
-                 (let [problem-bundle (james/build-problem problem error-ctx)
-                       attach-stages (make-stage-attacher problem-bundle error-ctx v-cancelled)
-                       {:keys [^Search search calibrated-temps built-stages]}
-                       (james/build-search problem-bundle fixed-init? opts error-ctx v-cancelled attach-stages)]
-                   (locking lifecycle-lock
-                     (vreset! v-search search))
-                   (when calibrated-temps
-                     (safe-swap! state-atom error-ctx #(assoc % :calibrated-temps calibrated-temps)))
-                   ;; Never start the search if calibration or construction failed!
-                   (when (and (not @v-cancelled) (nil? @(:v-error error-ctx)))
-                     (locking lifecycle-lock
-                       (when-not @v-cancelled
-                         (vreset! v-started true)))
-                     (when @v-started
-                       (james/attach-stop-criteria! search (:stop opts) (:minimizing? problem-bundle))
-                       (attach-listeners! search state-atom problem-bundle opts
-                                          {:error-ctx error-ctx :v-cancelled v-cancelled})
-                       (when built-stages
-                         (attach-stages search built-stages))
-                       (.start search)))))
-               (catch Throwable t
-                 (james/record-error! error-ctx t))
-               (finally
+             (let [prev-frame (when caller-frame (Var/getThreadBindingFrame))
+                   prev-flag (.get james/in-search-thread?)]
+               (when caller-frame
+                 (Var/resetThreadBindingFrame caller-frame))
+               (.set james/in-search-thread? Boolean/TRUE)
+               (try
+                 (vreset! v-worker-thread (Thread/currentThread))
                  (try
-                   (when-let [^Search s @v-search]
-                     (try (.dispose s) (catch Throwable _)))
+                   (when-not @v-cancelled
+                     (let [problem-bundle (james/build-problem problem error-ctx)
+                           attach-stages (make-stage-attacher problem-bundle error-ctx v-cancelled)
+                           {:keys [^Search search calibrated-temps built-stages]}
+                           (james/build-search problem-bundle fixed-init? opts error-ctx v-cancelled attach-stages)]
+                       (locking lifecycle-lock
+                         (vreset! v-search search))
+                       (when calibrated-temps
+                         (safe-swap! state-atom error-ctx #(assoc % :calibrated-temps calibrated-temps)))
+                       ;; Never start the search if calibration or construction failed!
+                       (when (and (not @v-cancelled) (nil? @(:v-error error-ctx)))
+                         (locking lifecycle-lock
+                           (when-not @v-cancelled
+                             (vreset! v-started true)))
+                         (when @v-started
+                           (james/attach-stop-criteria! search (:stop opts) (:minimizing? problem-bundle))
+                           (attach-listeners! search state-atom problem-bundle opts
+                                              {:error-ctx error-ctx :v-cancelled v-cancelled})
+                           (when built-stages
+                             (attach-stages search built-stages))
+                           (.start search)))))
+                   (catch Throwable t
+                     (james/record-error! error-ctx t))
                    (finally
-                     (ensure-finalized! state-atom v-search (boolean @v-cancelled) @(:v-error error-ctx))
-                     (deliver done-promise @state-atom))))))
+                     (try
+                       (when-let [^Search s @v-search]
+                         (try (.dispose s) (catch Throwable _)))
+                       (finally
+                         (ensure-finalized! state-atom v-search (boolean @v-cancelled) @(:v-error error-ctx))
+                         (deliver done-promise @state-atom)))))
+                 (finally
+                   (.set james/in-search-thread? prev-flag)
+                   (when caller-frame
+                     (Var/resetThreadBindingFrame prev-frame))))))
            (str "mister-rogers-" (or (:name opts) (name (or (:strategy opts) :random-descent)))))]
       (.setDaemon worker true)
       (.start worker))
@@ -374,8 +402,8 @@
 (defn stop!
   "Cooperatively stops an async SearchRun, waits for clean resource disposal,
    and returns the final result map. If called from inside the worker thread
-   or any search callback/watch (including Parallel Tempering replica threads),
-   signals stop non-blockingly and returns the current snapshot to avoid deadlocking."
+   or any search callback/watch/evaluation (including Parallel Tempering replica
+   threads), signals stop non-blockingly and returns the current snapshot."
   [^SearchRun run]
   (let [lock (.-lifecycle-lock run)
         v-search (.-v-search run)]
@@ -385,7 +413,7 @@
         (when @(.-v-started run)
           (.stop s)))))
   (if (or (identical? (Thread/currentThread) @(.-v-worker-thread run))
-          (true? (.get in-callback?)))
+          (true? (.get james/in-search-thread?)))
     @run
     @(.-done-promise run)))
 
@@ -398,10 +426,29 @@
    (deref (.-done-promise run) timeout-ms timeout-val)))
 
 (defn- safe-mean
-  "Computes an overflow-safe arithmetic mean of finite numbers."
+  "Computes an overflow-safe arithmetic mean of finite numbers via Welford's
+   online update (stays within [min, max] even for 3+ copies of Double/MAX_VALUE)."
   [nums]
-  (let [cnt (double (count nums))]
-    (reduce (fn [^double acc x] (+ acc (/ (double x) cnt))) 0.0 nums)))
+  (let [[_ ^double m]
+        (reduce (fn [[^long k ^double mean] x]
+                  (let [k' (inc k)
+                        dx (double x)]
+                    [k' (+ mean (/ (- dx mean) (double k')))]))
+                [0 0.0]
+                nums)]
+    m))
+
+(defn- exact-lt? [a b]
+  (if (or (and (instance? BigDecimal a) (ratio? b))
+          (and (ratio? a) (instance? BigDecimal b)))
+    (< (rationalize a) (rationalize b))
+    (< a b)))
+
+(defn- exact-gt? [a b]
+  (if (or (and (instance? BigDecimal a) (ratio? b))
+          (and (ratio? a) (instance? BigDecimal b)))
+    (> (rationalize a) (rationalize b))
+    (> a b)))
 
 (defn compare-strategies
   "Benchmarks multiple strategies (and/or neighborhoods) on `problem`.
@@ -420,7 +467,7 @@
     (throw (ex-info "compare-strategies :runs must be a positive integer" {:runs runs})))
   (let [shared (dissoc opts :strategies :runs)
         minimizing? (= (:goal problem) :minimize)
-        better? (if minimizing? < >)]
+        better? (if minimizing? exact-lt? exact-gt?)]
     (into {}
           (map (fn [[label strat-opts]]
                  (let [merged (merge shared strat-opts)

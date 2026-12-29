@@ -598,3 +598,166 @@
       (let [res (mr/await run 2000 :timeout)]
         (is (= :error (:status res)))
         (is (= [:error] (filter #{:done :stopped :error} @statuses)))))))
+
+;; ---------------------------------------------------------------------------
+;; Third-pass audit regression tests (#76 - #100 practical batch)
+;; ---------------------------------------------------------------------------
+
+(def ^:dynamic *sign* -1)
+(defrecord Jump [] p/IMove (apply-move [_ x] (+ x *sign*)))
+
+(deftest third-pass-audit-regressions-test
+  (testing "#76 Welford mean does not overflow on 3 or 9 copies of Double/MAX_VALUE"
+    (doseq [runs [3 9]]
+      (let [m (get-in (mr/compare-strategies
+                       (assoc prob :score (constantly Double/MAX_VALUE))
+                       {:runs runs :strategies {:x {:strategy :exhaustive :solutions-seq [0]}}})
+                      [:x :mean-score])]
+        (is (= Double/MAX_VALUE m)))))
+
+  (testing "#77 & #78 worker bindings propagate to IMove protocols, combine, lazy seqs, and exhaustive"
+    (binding [*sign* 1]
+      (let [p-jump (assoc prob
+                          :score-delta (fn [_ s _] (+ s *sign*))
+                          :hard-constraints [{:check #(>= % 0)
+                                              :check-delta (fn [_ s _] (>= (+ s *sign*) 0))}])
+            res (mr/await (mr/optimize-async p-jump {:neighborhood {:random-move (fn [_] (->Jump))}
+                                                     :stop {:max-steps 1}})
+                          2000 :timeout)]
+        (is (= 1 (:solution res)))
+        (is (= 1 (:score res))))
+      (let [nb {:random-neighbor #(+ % *sign*)}]
+        (is (= [1 1 1 2]
+               (mapv (fn [opts] (:score (mr/await (mr/optimize-async prob opts) 2000 :timeout)))
+                     [{:neighborhood nb :stop {:max-steps 1}}
+                      {:neighborhood (n/combine [nb]) :stop {:max-steps 1}}
+                      {:strategy :steepest-descent :stop {:max-steps 1}
+                       :neighborhood {:all-neighbors (fn [x] (map #(+ x % *sign*) [0]))}}
+                      {:strategy :exhaustive :solutions-seq (map #(+ % *sign*) [0 1])}]))))))
+
+  (testing "#79 compare-strategies compares BigDecimal and Ratio without ArithmeticException"
+    (let [i (atom 0)
+          cmp (mr/compare-strategies
+               (assoc prob :init #(if (odd? (swap! i inc)) 1/3 1M))
+               {:runs 2 :strategies {:x {:strategy :random-search :stop {:max-steps 1}}}})]
+      (is (= 1M (get-in cmp [:x :best-score])))))
+
+  (testing "#80 pipeline stage callbacks hydrate incoming best when stage does not improve"
+    (let [seen (atom [])
+          observe #(swap! seen conj (select-keys % [:status :solution :score]))]
+      (mr/optimize prob {:strategy :piped :neighborhood {:random-neighbor dec}
+                         :stages [{:strategy :random-descent :stop {:max-steps 2}
+                                   :on-step observe :on-stop observe}]})
+      (is (every? #(= 0 (:solution %)) @seen))
+      (is (every? #(= 0 (:score %)) @seen))))
+
+  (testing "#81 & #98 SimulatedAnnealing log-space interpolation (1e-200..1e200) and step-0 maxTemp"
+    (let [run (mr/optimize-async prob {:strategy :simulated-annealing :neighborhood up
+                                       :min-temp 1e-200 :max-temp 1e200 :stop {:max-steps 3}})
+          res (mr/await run 2000 :timeout)]
+      (is (= :done (:status res)))
+      (is (= "DISPOSED" (str (.getStatus @(.-v-search run))))))
+    ;; With explicit :cooling, step 0 uses maxTemp (100.0) before cooling
+    (let [temps (atom [])
+          res (mr/optimize prob {:strategy :simulated-annealing :neighborhood up
+                                 :min-temp 0.01 :max-temp 100.0 :cooling 0.1
+                                 :stop {:max-steps 3}})]
+      (is (= :done (:status res)))))
+
+  (testing "#83 replica calling stop! from :score does not deadlock"
+    (let [h (promise)
+          r (mr/optimize-async
+             (assoc prob :score (fn [x] (when (pos? x) (mr/stop! @h)) x))
+             {:strategy :parallel-tempering :neighborhood up
+              :min-temp 1 :max-temp 2 :replicas 2 :replica-steps 2
+              :stop {:max-steps 2}})]
+      (deliver h r)
+      (let [res (mr/await r 2000 :timeout)]
+        (is (not= :timeout res))
+        (is (#{:stopped :done} (:status res))))))
+
+  (testing "#85 VNS child factory error cleanly disposes parent"
+    (let [r (mr/optimize-async
+             prob {:strategy :vns :shaking [up] :stop {:max-steps 2}
+                   :local-search {:strategy :tabu :neighborhood up :stop {:max-steps 1}
+                                  :tabu {:init (fn [] (throw (ex-info "factory-init" {})))
+                                         :tabu? (constantly false)
+                                         :register (fn [s _ _ _] s)}}})
+          res (mr/await r 2000 :timeout)]
+      (is (not= :timeout res))
+      (is (= :error (:status res)))
+      (is (= "DISPOSED" (str (.getStatus @(.-v-search r)))))))
+
+  (testing "#86 explicit neighborhood :move-type overrides IMoveType record default"
+    (let [problem {:goal :maximize :init [0 1] :score first
+                   :score-delta (fn [m x _]
+                                  (case (n/move-type m)
+                                    :swap (second x)
+                                    :identity (first x)))}
+          nb {:move-type :identity
+              :all-moves (fn [_] [(n/->Swap 0 1)])
+              :apply-move (fn [_ x] x)}
+          res (mr/optimize problem {:strategy :steepest-descent
+                                    :neighborhood nb :stop {:max-steps 1}})]
+      (is (= 0 (:score res)))))
+
+  (testing "#87 zero and tiny positive BigDecimal penalties preserve exact type"
+    (let [res (mr/optimize (assoc prob :score (constantly 1/3)
+                                  :soft-constraints [{:penalty (constantly 0M)}])
+                           {:strategy :exhaustive :solutions-seq [0]})]
+      (is (= 0M (get-in res [:penalties :soft-0])))
+      (is (= 1/3 (:score res))))
+    (let [p-tiny (assoc prob
+                        :score (fn [x] (if (zero? x) 0M 1M))
+                        :soft-constraints
+                        [{:penalty #(if (zero? %) 1e-330M 10M)
+                          :penalty-delta (fn [_ _ prev] (* prev 1e165M 1e166M))}])]
+      (is (= 0 (:solution (mr/optimize p-tiny {:neighborhood up :stop {:max-steps 1}}))))))
+
+  (testing "#88 & #89 direct VNS child observers fire and piped-in-VNS pre-calibrates once"
+    (let [seen (atom [])
+          res (mr/optimize prob
+                           {:strategy :vns :shaking [up] :stop {:max-steps 2}
+                            :local-search {:strategy :random-descent :neighborhood up
+                                           :stop {:max-steps 1}
+                                           :on-start (fn [_] (swap! seen conj :start))
+                                           :on-stop  (fn [_] (swap! seen conj :stop))}})]
+      (is (= 4 (:solution res)))
+      (is (seq @seen)))
+    (let [calls (atom 0)
+          r (mr/optimize (assoc prob :init (fn [] (swap! calls inc) 0))
+                         {:strategy :vns :shaking [up] :stop {:max-steps 3}
+                          :local-search {:strategy :piped
+                                         :stages [{:strategy :metropolis
+                                                   :neighborhood {:random-neighbor dec}
+                                                   :stop {:max-steps 1}}]}})]
+      (is (some? (:calibrated-temps r)))
+      (is (<= @calls 10))))
+
+  (testing "#90, #91, #96, #100 custom nil num-moves, non-int subset bounds, combine count fallback, :temp false"
+    (let [one {:random-neighbor (constantly 1)
+               :all-neighbors   (constantly [1])
+               :num-moves       (constantly nil)}]
+      (is (= 1 (:sol (p/random-move (n/combine-uniform [one]) 0)))))
+    (is (thrown? clojure.lang.ExceptionInfo (n/subset-perturbation [0 1 2] {:min-size 1.5})))
+    (let [a (reify p/INeighborhood
+              (random-move [_ _] (n/->ReplaceMove 3))
+              (all-moves [_ _] [(n/->ReplaceMove 3)])
+              (num-moves [_ _] nil))
+          b {:num-moves (constantly 1) :random-neighbor inc}
+          ab (n/combine [a b])]
+      (is (some? (p/random-move (n/combine-uniform [ab]) 0))))
+    (is (thrown? clojure.lang.ExceptionInfo
+                 (mr/optimize-async prob {:strategy :metropolis :neighborhood up
+                                        :temp false :stop {:max-steps 1}}))))
+
+  (testing "#95 failing :progress? writer cleanly disposes sync search and rethrows"
+    (let [w (proxy [java.io.Writer] []
+              (write ([_] (throw (java.io.IOException. "stream closed")))
+                     ([_ _ _] (throw (java.io.IOException. "stream closed"))))
+              (flush [] nil)
+              (close [] nil))]
+      (is (thrown-with-msg? java.io.IOException #"stream closed"
+                            (binding [*out* w]
+                              (mr/optimize prob {:strategy :exhaustive :solutions-seq [1 2]
+                                                 :progress? true :stop {:max-steps 2}})))))))

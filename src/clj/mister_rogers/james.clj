@@ -3,7 +3,7 @@
    Java JAMES (org.jamesframework) execution engine."
   (:require [mister-rogers.protocols :as p]
             [mister-rogers.neighborhood :as n])
-  (:import [clojure.lang RestFn Util]
+  (:import [clojure.lang RestFn Util Var]
            [io.github.engelberg.mister_rogers
             FirstImprovementTabuSearch SafeParallelTempering SafeSteepestDescent
             SafeTabuSearch SafeVariableNeighbourhoodDescent
@@ -11,6 +11,7 @@
            [java.math BigDecimal]
            [java.util ArrayList Collection]
            [java.util.concurrent ThreadLocalRandom TimeUnit]
+           [java.util.function Consumer Supplier]
            [org.jamesframework.core.factory LocalSearchFactory]
            [org.jamesframework.core.problems GenericProblem Problem]
            [org.jamesframework.core.problems.constraints Constraint PenalizingConstraint]
@@ -33,101 +34,20 @@
             MaxTimeWithoutImprovement MinDelta StopCriterion]))
 
 ;; ---------------------------------------------------------------------------
-;; Dynamic binding capture (zero overhead when no thread bindings are active)
+;; Search-thread marker & dynamic binding frame propagation
 ;; ---------------------------------------------------------------------------
 
-(defn- maybe-bound-fn [has-bindings? f]
-  (if (and has-bindings? (fn? f))
-    (bound-fn* f)
-    f))
-
-(defn bind-problem
-  "Captures active Clojure dynamic bindings on user functions in `prob` so
-   worker threads and Parallel Tempering replicas observe the caller's bindings.
-   Zero overhead when no dynamic bindings are active."
-  [prob]
-  (if-not (seq (get-thread-bindings))
-    prob
-    (let [wrap #(maybe-bound-fn true %)]
-      (cond-> prob
-        (fn? (:init prob))        (update :init wrap)
-        (fn? (:score prob))       (update :score wrap)
-        (fn? (:score-delta prob)) (update :score-delta wrap)
-        (seq (:hard-constraints prob))
-        (update :hard-constraints
-                (fn [hcs]
-                  (mapv (fn [hc]
-                          (cond-> hc
-                            (fn? (:check hc))       (update :check wrap)
-                            (fn? (:check-delta hc)) (update :check-delta wrap)))
-                        hcs)))
-        (seq (:soft-constraints prob))
-        (update :soft-constraints
-                (fn [scs]
-                  (mapv (fn [sc]
-                          (cond-> sc
-                            (fn? (:penalty sc))       (update :penalty wrap)
-                            (fn? (:penalty-delta sc)) (update :penalty-delta wrap)))
-                        scs)))))))
-
-(defn- bind-neighborhood [nb]
-  (if-not (map? nb)
-    nb
-    (let [wrap #(maybe-bound-fn true %)]
-      (cond-> nb
-        (fn? (:random-move nb))     (update :random-move wrap)
-        (fn? (:all-moves nb))       (update :all-moves wrap)
-        (fn? (:apply-move nb))      (update :apply-move wrap)
-        (fn? (:num-moves nb))       (update :num-moves wrap)
-        (fn? (:random-neighbor nb)) (update :random-neighbor wrap)
-        (fn? (:all-neighbors nb))   (update :all-neighbors wrap)))))
-
-(defn bind-opts
-  "Captures active Clojure dynamic bindings on user functions in `opts`."
-  [opts]
-  (if-not (seq (get-thread-bindings))
-    opts
-    (let [wrap #(maybe-bound-fn true %)]
-      (cond-> opts
-        (map? (:neighborhood opts))      (update :neighborhood bind-neighborhood)
-        (seq (:neighborhoods opts))      (update :neighborhoods #(mapv bind-neighborhood %))
-        (seq (:shaking opts))            (update :shaking #(mapv bind-neighborhood %))
-        (map? (:local-search opts))      (update :local-search bind-opts)
-        (seq (:stages opts))             (update :stages #(mapv bind-opts %))
-        (fn? (:tabu opts))
-        (update :tabu (fn [f]
-                        (let [arities (let [ms (.getDeclaredMethods (class f))]
-                                        (reduce (fn [acc ^java.lang.reflect.Method m]
-                                                  (if (= "invoke" (.getName m))
-                                                    (conj acc (alength (.getParameterTypes m)))
-                                                    acc))
-                                                #{} ms))
-                              variadic? (instance? RestFn f)
-                              bf (bound-fn* f)]
-                          (cond
-                            (and (not variadic?) (= arities #{1})) (fn [m] (bf m))
-                            (and (not variadic?) (= arities #{2})) (fn [m s] (bf m s))
-                            :else bf))))
-        (map? (:tabu opts))
-        (update :tabu (fn [tm]
-                        (cond-> tm
-                          (fn? (:record tm))   (update :record wrap)
-                          (fn? (:check tm))    (update :check wrap)
-                          (fn? (:init tm))     (update :init wrap)
-                          (fn? (:tabu? tm))    (update :tabu? wrap)
-                          (fn? (:register tm)) (update :register wrap))))
-        (fn? (:on-start opts))           (update :on-start wrap)
-        (fn? (:on-best opts))            (update :on-best wrap)
-        (fn? (:on-step opts))            (update :on-step wrap)
-        (fn? (:on-stop opts))            (update :on-stop wrap)))))
+(def ^ThreadLocal in-search-thread?
+  (ThreadLocal/withInitial (reify Supplier (get [_] Boolean/FALSE))))
 
 ;; ---------------------------------------------------------------------------
 ;; Error interception helper (ensures JAMES exits cleanly & disposes pools)
 ;; ---------------------------------------------------------------------------
 
 (defn make-error-ctx []
-  {:v-error  (volatile! nil)
-   :v-search (volatile! nil)})
+  {:v-error       (volatile! nil)
+   :v-search      (volatile! nil)
+   :binding-frame (Var/cloneThreadBindingFrame)})
 
 (defn record-error!
   "Records the first Throwable on error-ctx and cooperatively stops the active JAMES search
@@ -170,9 +90,11 @@
     (when-not (Double/isFinite d)
       (throw (ex-info "Soft constraint :penalty must return a finite number (got NaN or Infinity)"
                       {:returned raw})))
-    (if (> d 0.0)
-      (WrapPenalizingValidation. raw d)
-      (WrapPenalizingValidation. (if (integer? raw) 0 0.0) 0.0))))
+    ;; Preserve the exact raw nonnegative numeric value (including 0M and tiny positive
+    ;; BigDecimals like 1e-330M that underflow to 0.0 as double); only normalize negative values.
+    (if (< d 0.0)
+      (WrapPenalizingValidation. (if (integer? raw) 0 0.0) 0.0)
+      (WrapPenalizingValidation. raw d))))
 
 (defn- exact-add [a b]
   (if (or (and (instance? BigDecimal a) (ratio? b))
@@ -249,20 +171,19 @@
     (let [^Solution s solution]
       (set! (.-o s) (.-undo s))))
   Object
-  ;; Compare both `move` (without unwrapping BoundMove) AND `(p/move-type move)`
-  ;; so JAMES's SingleEvaluatedMoveCache distinguishes both custom BoundMoves
-  ;; and metadata-tagged IMove records across combined neighborhoods.
+  ;; Compare both `move` (without unwrapping BoundMove) AND `(n/move-type move)`
+  ;; (which respects explicit :move-type metadata overrides on IMove records!).
   (equals [this other]
     (cond
       (identical? this other) true
       (instance? WrapMove other)
       (let [om (.-move ^WrapMove other)]
-        (and (= (p/move-type move) (p/move-type om))
+        (and (= (n/move-type move) (n/move-type om))
              (Util/equiv move om)))
       :else false))
   (hashCode [_]
     (unchecked-int
-     (+ (* 31 (Util/hasheq (p/move-type move)))
+     (+ (* 31 (Util/hasheq (n/move-type move)))
         (Util/hasheq move))))
   (toString [_]
     (str (p/unwrap-move move))))
@@ -272,10 +193,11 @@
    When `error-ctx` is provided, exceptions are captured and trigger clean search stop."
   ([neigh] (build-neighborhood neigh nil))
   ([neigh error-ctx]
-   (let [norm (n/normalize-neighborhood neigh)]
+   (let [norm (n/normalize-neighborhood neigh)
+         v-error (when error-ctx (:v-error error-ctx))]
      (reify Neighbourhood
        (getRandomMove [_ solution _rnd]
-         (if (and error-ctx (failed? error-ctx))
+         (if (and v-error @v-error)
            nil
            (try
              (when-let [m (p/random-move norm (.-o ^Solution solution))]
@@ -285,7 +207,7 @@
                  (do (record-error! error-ctx t) nil)
                  (throw t))))))
        (getAllMoves [_ solution]
-         (if (and error-ctx (failed? error-ctx))
+         (if (and v-error @v-error)
            (ArrayList.)
            (try
              (let [ms (p/all-moves norm (.-o ^Solution solution))
@@ -329,12 +251,13 @@
 
 (defn- build-objective [minimizing? score-fn score-delta-fn error-ctx]
   (let [min? (boolean minimizing?)
-        safe-eval (WrapEvaluation. 0.0 0.0)]
+        safe-eval (WrapEvaluation. 0.0 0.0)
+        v-error (when error-ctx (:v-error error-ctx))]
     (if score-delta-fn
       (reify Objective
         (isMinimizing [_] min?)
         (evaluate [_ solution _data]
-          (if (and error-ctx (failed? error-ctx))
+          (if (and v-error @v-error)
             safe-eval
             (try
               (wrap-evaluation (score-fn (.-o ^Solution solution)))
@@ -343,7 +266,7 @@
                   (do (record-error! error-ctx t) safe-eval)
                   (throw t))))))
         (evaluate [_ move cur-sol cur-eval _data]
-          (if (and error-ctx (failed? error-ctx))
+          (if (and v-error @v-error)
             safe-eval
             (try
               (let [raw-move (.-move ^WrapMove move)
@@ -364,7 +287,7 @@
       (reify Objective
         (isMinimizing [_] min?)
         (evaluate [_ solution _data]
-          (if (and error-ctx (failed? error-ctx))
+          (if (and v-error @v-error)
             safe-eval
             (try
               (wrap-evaluation (score-fn (.-o ^Solution solution)))
@@ -997,16 +920,19 @@
 (defn- require-random-move! [strategy neigh]
   (when-not neigh
     (throw (ex-info (str "Strategy " strategy " requires :neighborhood") {:strategy strategy})))
-  (when-not (n/has-random-move? neigh)
-    (throw (ex-info (str "Strategy " strategy " requires a neighborhood supporting :random-move (or :random-neighbor)")
-                    {:strategy strategy}))))
+  ;; Normalize upfront so malformed custom maps fail during validation rather than mid-search
+  (let [norm (n/normalize-neighborhood neigh)]
+    (when-not (n/has-random-move? norm)
+      (throw (ex-info (str "Strategy " strategy " requires a neighborhood supporting :random-move (or :random-neighbor)")
+                      {:strategy strategy})))))
 
 (defn- require-all-moves! [strategy neigh]
   (when-not neigh
     (throw (ex-info (str "Strategy " strategy " requires :neighborhood") {:strategy strategy})))
-  (when-not (n/has-all-moves? neigh)
-    (throw (ex-info (str "Strategy " strategy " requires a neighborhood supporting :all-moves (or :all-neighbors)")
-                    {:strategy strategy}))))
+  (let [norm (n/normalize-neighborhood neigh)]
+    (when-not (n/has-all-moves? norm)
+      (throw (ex-info (str "Strategy " strategy " requires a neighborhood supporting :all-moves (or :all-neighbors)")
+                      {:strategy strategy})))))
 
 (def ^:private unsupported-nested-piped-keys
   [:stop :on-start :on-best :on-step :on-stop :progress?])
@@ -1061,9 +987,10 @@
       :metropolis
       (do
         (require-random-move! strategy neigh)
-        (when-let [t (:temp opts)]
-          (when-not (and (number? t) (Double/isFinite (double t)) (> (double t) 0.0))
-            (throw (ex-info ":temp must be a finite number > 0" {:temp t})))))
+        (when (some? (:temp opts))
+          (let [t (:temp opts)]
+            (when-not (and (number? t) (Double/isFinite (double t)) (> (double t) 0.0))
+              (throw (ex-info ":temp must be a finite number > 0" {:temp t}))))))
 
       :simulated-annealing
       (do
@@ -1072,6 +999,14 @@
           (let [c (:cooling opts)]
             (when-not (and (number? c) (Double/isFinite (double c)) (< 0.0 (double c) 1.0))
               (throw (ex-info ":cooling must be a finite number strictly in (0, 1)" {:cooling c})))))
+        (when (some? (:min-temp opts))
+          (let [lo (:min-temp opts)]
+            (when-not (and (number? lo) (Double/isFinite (double lo)) (> (double lo) 0.0))
+              (throw (ex-info ":min-temp must be a finite number > 0" {:min-temp lo})))))
+        (when (some? (:max-temp opts))
+          (let [hi (:max-temp opts)]
+            (when-not (and (number? hi) (Double/isFinite (double hi)) (> (double hi) 0.0))
+              (throw (ex-info ":max-temp must be a finite number > 0" {:max-temp hi})))))
         (when (and (some? (:min-temp opts)) (some? (:max-temp opts)))
           (when (> (double (:min-temp opts)) (double (:max-temp opts)))
             (throw (ex-info ":min-temp must be <= :max-temp"
@@ -1088,6 +1023,14 @@
           (let [rs (:replica-steps opts)]
             (when-not (and (integer? rs) (pos? rs))
               (throw (ex-info ":replica-steps must be a positive integer" {:replica-steps rs})))))
+        (when (some? (:min-temp opts))
+          (let [lo (:min-temp opts)]
+            (when-not (and (number? lo) (Double/isFinite (double lo)) (> (double lo) 0.0))
+              (throw (ex-info ":min-temp must be a finite number > 0" {:min-temp lo})))))
+        (when (some? (:max-temp opts))
+          (let [hi (:max-temp opts)]
+            (when-not (and (number? hi) (Double/isFinite (double hi)) (> (double hi) 0.0))
+              (throw (ex-info ":max-temp must be a finite number > 0" {:max-temp hi})))))
         (when (and (some? (:min-temp opts)) (some? (:max-temp opts)))
           (when (>= (double (:min-temp opts)) (double (:max-temp opts)))
             (throw (ex-info ":min-temp must be strictly less than :max-temp for :parallel-tempering"
@@ -1212,7 +1155,22 @@
              replicas (int (or (:replicas opts) 8))
              {:keys [min-temp max-temp calibrated?]}
              (resolve-temp-bounds problem j-neigh minimizing? fixed-init? opts v-cancelled error-ctx true)
-             pt (SafeParallelTempering. problem j-neigh replicas min-temp max-temp)]
+             frame (when error-ctx (:binding-frame error-ctx))
+             replica-wrapper
+             (reify Consumer
+               (accept [_ r]
+                 (let [prev-flag (.get in-search-thread?)
+                       prev-frame (when frame (Var/getThreadBindingFrame))]
+                   (.set in-search-thread? Boolean/TRUE)
+                   (when frame
+                     (Var/resetThreadBindingFrame frame))
+                   (try
+                     (.run ^Runnable r)
+                     (finally
+                       (when frame
+                         (Var/resetThreadBindingFrame prev-frame))
+                       (.set in-search-thread? prev-flag))))))
+             pt (SafeParallelTempering. problem j-neigh replicas min-temp max-temp replica-wrapper)]
          (when-let [rs (:replica-steps opts)]
            (.setReplicaSteps pt (long rs)))
          (cond-> {:search pt}
@@ -1236,31 +1194,67 @@
                                                      (:shaking opts)))
              raw-ls (merge (when neigh {:neighborhood neigh})
                            (or (:local-search opts) {:strategy :steepest-descent}))
-             ls-strat (or (:strategy raw-ls) :random-descent)
-             ;; Pre-calibrate once if the nested local search is temperature-based with omitted/nil temps!
-             pre-cal (when (and (#{:metropolis :simulated-annealing :parallel-tempering} ls-strat)
-                                (or (and (= ls-strat :metropolis) (nil? (:temp raw-ls)))
-                                    (and (#{:simulated-annealing :parallel-tempering} ls-strat)
-                                         (or (nil? (:min-temp raw-ls)) (nil? (:max-temp raw-ls))))))
-                       (let [ls-jneigh (build-neighborhood (:neighborhood raw-ls) error-ctx)]
-                         (if (= ls-strat :metropolis)
-                           {:temp (:temp (calibrate-temps problem ls-jneigh minimizing? fixed-init? v-cancelled error-ctx))}
-                           (select-keys (resolve-temp-bounds problem ls-jneigh minimizing? fixed-init?
-                                                             raw-ls v-cancelled error-ctx (= ls-strat :parallel-tempering))
-                                        [:min-temp :max-temp]))))
-             ;; Merge pre-cal AFTER raw-ls so explicit nil bounds do not overwrite calibrated temps!
-             eff-ls-opts (merge raw-ls pre-cal)
+             pre-cal-one
+             (fn [ls-map]
+               (let [ls-strat (or (:strategy ls-map) :random-descent)]
+                 (cond
+                   (= ls-strat :piped)
+                   (let [flat (flatten-piped-stages (:stages ls-map) (:neighborhood ls-map))
+                         resolved (mapv (fn [st]
+                                          (let [s-strat (or (:strategy st) :random-descent)
+                                                cal (when (and (#{:metropolis :simulated-annealing :parallel-tempering} s-strat)
+                                                               (or (and (= s-strat :metropolis) (nil? (:temp st)))
+                                                                   (and (#{:simulated-annealing :parallel-tempering} s-strat)
+                                                                        (or (nil? (:min-temp st)) (nil? (:max-temp st))))))
+                                                      (let [jnb (build-neighborhood (:neighborhood st) error-ctx)]
+                                                        (if (= s-strat :metropolis)
+                                                          {:temp (:temp (calibrate-temps problem jnb minimizing? fixed-init? v-cancelled error-ctx))}
+                                                          (select-keys (resolve-temp-bounds problem jnb minimizing? fixed-init?
+                                                                                            st v-cancelled error-ctx (= s-strat :parallel-tempering))
+                                                                       [:min-temp :max-temp]))))]
+                                            [(merge st cal) cal]))
+                                        flat)
+                         cals (keep second resolved)]
+                     {:opts (assoc ls-map :stages (mapv first resolved))
+                      :cal  (when (seq cals) (vec cals))})
+
+                   (and (#{:metropolis :simulated-annealing :parallel-tempering} ls-strat)
+                        (or (and (= ls-strat :metropolis) (nil? (:temp ls-map)))
+                            (and (#{:simulated-annealing :parallel-tempering} ls-strat)
+                                 (or (nil? (:min-temp ls-map)) (nil? (:max-temp ls-map))))))
+                   (let [ls-jneigh (build-neighborhood (:neighborhood ls-map) error-ctx)
+                         cal (if (= ls-strat :metropolis)
+                               {:temp (:temp (calibrate-temps problem ls-jneigh minimizing? fixed-init? v-cancelled error-ctx))}
+                               (select-keys (resolve-temp-bounds problem ls-jneigh minimizing? fixed-init?
+                                                                 ls-map v-cancelled error-ctx (= ls-strat :parallel-tempering))
+                                            [:min-temp :max-temp]))]
+                     {:opts (merge ls-map cal)
+                      :cal  cal})
+
+                   :else
+                   {:opts ls-map :cal nil})))
+             {:keys [opts cal]} (pre-cal-one raw-ls)
+             eff-ls-opts opts
              factory (reify LocalSearchFactory
                        (create [_ _p]
-                         (let [{:keys [search built-stages]}
-                               (build-search problem-bundle fixed-init? eff-ls-opts
-                                             error-ctx v-cancelled attach-stages-fn)]
-                           (attach-stop-criteria! search (:stop eff-ls-opts) minimizing?)
-                           (when (and built-stages attach-stages-fn)
-                             (attach-stages-fn search built-stages))
-                           ^LocalSearch search)))]
+                         (if (and error-ctx (failed? error-ctx))
+                           nil
+                           (try
+                             (let [{:keys [search built-stages]}
+                                   (build-search problem-bundle fixed-init? eff-ls-opts
+                                                 error-ctx v-cancelled attach-stages-fn)]
+                               (attach-stop-criteria! search (:stop eff-ls-opts) minimizing?)
+                               (when attach-stages-fn
+                                 (if built-stages
+                                   (attach-stages-fn search built-stages)
+                                   (attach-stages-fn nil [{:search search :opts eff-ls-opts}])))
+                               ^LocalSearch search)
+                             (catch Throwable t
+                               (if error-ctx
+                                 (do (record-error! error-ctx t) nil)
+                                 (throw t)))))))]
          (cond-> {:search (SafeVariableNeighbourhoodSearch. sname problem j-shaking factory)}
-           pre-cal (assoc :calibrated-temps pre-cal)))
+           cal (assoc :calibrated-temps cal)))
 
        :piped
        (let [flat-stages (flatten-piped-stages (:stages opts) neigh)

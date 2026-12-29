@@ -7,15 +7,16 @@ import org.jamesframework.core.search.neigh.Neighbourhood;
 
 /**
  * Geometric-cooling Simulated Annealing built on top of JAMES's MetropolisSearch.
- * Supports explicit per-step multiplicative cooling (takes precedence when > 0),
- * step-budget cooling (reaching minTemp on the final step), or runtime-budget cooling.
+ * Interpolates in log-space (preventing underflow on wide ranges like 1e-200..1e200)
+ * and uses maxTemp on the first proposal before applying explicit cooling multipliers.
  */
 public class SimulatedAnnealing<SolutionType extends Solution>
         extends MetropolisSearch<SolutionType> {
 
     private final double maxTemp;
     private final double minTemp;
-    private final double ratio;
+    private final double logMax;
+    private final double logMin;
     private final long maxSteps;
     private final long maxRuntimeMillis;
     private final double coolingRate;
@@ -42,7 +43,8 @@ public class SimulatedAnnealing<SolutionType extends Solution>
         }
         this.minTemp = minTemp;
         this.maxTemp = maxTemp;
-        this.ratio = minTemp / maxTemp;
+        this.logMax = Math.log(maxTemp);
+        this.logMin = Math.log(minTemp);
         this.maxSteps = maxSteps;
         this.maxRuntimeMillis = maxRuntimeMillis;
         this.coolingRate = coolingRate;
@@ -56,25 +58,40 @@ public class SimulatedAnnealing<SolutionType extends Solution>
         setTemperature(maxTemp);
     }
 
+    private double interpolateTemp(double progress) {
+        if (progress <= 0.0) return maxTemp;
+        if (progress >= 1.0) return minTemp;
+        double t = Math.exp(logMax + progress * (logMin - logMax));
+        if (!Double.isFinite(t) || t <= 0.0) {
+            return minTemp;
+        }
+        return Math.max(minTemp, Math.min(maxTemp, t));
+    }
+
     @Override
     protected void searchStep() {
-        double nextTemp;
         if (coolingRate > 0.0) {
-            nextTemp = Math.max(minTemp, currentTemp * coolingRate);
+            // Use currentTemp (starts at maxTemp on step 0), then cool for next step
+            setTemperature(currentTemp);
+            super.searchStep();
+            currentTemp = Math.max(minTemp, currentTemp * coolingRate);
         } else if (maxSteps > 0) {
             double progress = (maxSteps == 1)
                     ? 0.0
                     : Math.min(1.0, (double) getSteps() / (double) (maxSteps - 1));
-            nextTemp = maxTemp * Math.pow(ratio, progress);
+            currentTemp = interpolateTemp(progress);
+            setTemperature(currentTemp);
+            super.searchStep();
         } else if (maxRuntimeMillis > 0) {
             long rt = Math.max(0L, getRuntime());
             double progress = Math.min(1.0, (double) rt / (double) maxRuntimeMillis);
-            nextTemp = maxTemp * Math.pow(ratio, progress);
+            currentTemp = interpolateTemp(progress);
+            setTemperature(currentTemp);
+            super.searchStep();
         } else {
-            nextTemp = Math.max(minTemp, currentTemp * 0.9999);
+            setTemperature(currentTemp);
+            super.searchStep();
+            currentTemp = Math.max(minTemp, currentTemp * 0.9999);
         }
-        currentTemp = nextTemp;
-        setTemperature(nextTemp);
-        super.searchStep();
     }
 }

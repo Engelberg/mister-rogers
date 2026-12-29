@@ -18,9 +18,12 @@
 (defn move-type
   "Returns the move-type keyword for a move (e.g. :swap, :two-opt, :two-opt-circular,
    :insert, :subset-swap, :subset-add, :subset-remove, :assign, :pair-swap, :replace,
-   or a custom neighborhood's :move-type), or nil."
+   or a custom neighborhood's :move-type), or nil.
+   An explicit :move-type attached via metadata on a custom neighborhood takes precedence
+   over a record's default IMoveType."
   [move]
-  (p/move-type move))
+  (or (::move-type (meta move))
+      (p/move-type move)))
 
 ;; ---------------------------------------------------------------------------
 ;; Fast vector mutation helpers (using transients)
@@ -161,7 +164,7 @@
   p/IMove
   (apply-move [_ sol] (apply-fn move sol))
   p/IMoveType
-  (move-type [_] (p/move-type move))
+  (move-type [_] (move-type move))
   p/IUnwrapMove
   (unwrap-move [_] move)
   Object
@@ -171,13 +174,13 @@
       (instance? BoundMove other)
       (let [^BoundMove o other]
         (and (identical? apply-fn (.-apply-fn o))
-             (= (p/move-type move) (p/move-type (.-move o)))
+             (= (move-type move) (move-type (.-move o)))
              (Util/equiv move (.-move o))))
       :else false))
   (hashCode [_]
     (unchecked-int
      (+ (* 31 (+ (* 31 (System/identityHashCode apply-fn))
-                 (Util/hasheq (p/move-type move))))
+                 (Util/hasheq (move-type move))))
         (Util/hasheq move))))
   (toString [_] (str move)))
 
@@ -336,6 +339,10 @@
    Moves: (->SubsetAdd add), (->SubsetRemove remove), (->SubsetSwap add remove)."
   ([domain] (subset-perturbation domain {}))
   ([domain {:keys [min-size max-size]}]
+   (when (and (some? min-size) (not (integer? min-size)))
+     (throw (ex-info ":min-size must be an integer" {:min-size min-size})))
+   (when (and (some? max-size) (not (integer? max-size)))
+     (throw (ex-info ":max-size must be an integer" {:max-size max-size})))
    (let [domain-vec (distinct-vec domain)
          d (long (count domain-vec))
          lo (long (or min-size 0))
@@ -624,10 +631,11 @@
                 (throw (ex-info "Neighborhood does not define :all-neighbors" {:neighborhood neigh})))
               (map #(ReplaceMove. %) (all-neighbors sol)))
             (num-moves [_ sol]
-              (cond
-                num-moves (long (num-moves sol))
-                all-neighbors (long (count (all-neighbors sol)))
-                :else nil)))
+              (or (when num-moves
+                    (when-let [c (num-moves sol)]
+                      (long c)))
+                  (when all-neighbors
+                    (long (count (all-neighbors sol)))))))
           {::has-random-move (boolean random-neighbor)
            ::has-all-moves (boolean all-neighbors)
            ::has-num-moves (boolean (or num-moves all-neighbors))})
@@ -643,10 +651,11 @@
                 (throw (ex-info "Neighborhood does not define :all-moves" {:neighborhood neigh})))
               (map #(wrap-custom-move % apply-move move-type) (all-moves sol)))
             (num-moves [_ sol]
-              (cond
-                num-moves (long (num-moves sol))
-                all-moves (long (count (all-moves sol)))
-                :else nil)))
+              (or (when num-moves
+                    (when-let [c (num-moves sol)]
+                      (long c)))
+                  (when all-moves
+                    (long (count (all-moves sol)))))))
           {::has-random-move (boolean random-move)
            ::has-all-moves (boolean all-moves)
            ::has-num-moves (boolean (or num-moves all-moves))})))
@@ -758,12 +767,16 @@
           (all-moves [_ sol]
             (mapcat #(p/all-moves % sol) neighs))
           (num-moves [_ sol]
-            (let [counts (mapv #(p/num-moves % sol) neighs)]
+            (let [counts (mapv (fn [nb]
+                                 (or (p/num-moves nb sol)
+                                     (when (has-all-moves? nb)
+                                       (long (count (p/all-moves nb sol))))))
+                               neighs)]
               (when (every? some? counts)
                 (reduce + 0 counts)))))
         {::has-random-move all-rand?
          ::has-all-moves all-enum?
-         ::has-num-moves all-cnt?}))))
+         ::has-num-moves (every? #(or (has-num-moves? %) (has-all-moves? %)) neighs)}))))
 
 (defn combine-uniform
   "Combines multiple neighborhoods so every individual move across the union is
